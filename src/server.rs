@@ -647,6 +647,11 @@ pub async fn play(
 
     // Deliverability decides the rung here, not only the output device: a
     // source slower than real-time would stutter however good the master is.
+    // Kick the Soulseek search off now, in parallel with the resolve below. A
+    // slow Monochrome track then costs only the wait it must cost, not that wait
+    // plus a search that could have been running the whole time.
+    st.harvester.harvest(title.clone(), artist.clone());
+
     // Lossless only: ask for the FLAC tier directly. The 320 rung is never even
     // constructed on this path, so it cannot leak into playback by accident.
     let Some(res) = race_resolve(&st.client, &title, &artist, duration_ms, OutputMode::Speakers).await else {
@@ -668,7 +673,7 @@ pub async fn play(
             std::env::var("LOSSLESS_WAIT_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(150_000),
+                .unwrap_or(4_000),
         );
         match st
             .harvester
@@ -725,8 +730,21 @@ pub async fn play(
     }
 
     // A lossless stream that measured fast enough can play directly.
-    let (source, progress, tmp) = crate::stream::spool(st.client.clone(), res.url.clone(), 256 << 20);
-    if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(3000)) {
+    // Stream into the library, not /tmp: the download keeps running after
+    // playback starts, so when the track ends the file is already complete and
+    // the next play of it is a local read (~0.1 s) instead of a second fetch.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let safe: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
+        .collect();
+    let dest = std::path::PathBuf::from(format!(
+        "{home}/.local/slskd/downloads/StreamCache/{}.flac",
+        safe.trim()
+    ));
+    let (source, progress, tmp) =
+        crate::stream::spool_to(st.client.clone(), res.url.clone(), 256 << 20, dest);
+    if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(800)) {
         let p = progress.0.lock().unwrap();
         if let Some(err) = &p.failed {
             return (
@@ -759,10 +777,9 @@ pub async fn play(
     let result = st
         .player
         .play_source(Box::new(source), meta, position_ms);
-    // The temp file backs the decoder for the whole track, so it is unlinked
-    // only after the source is handed over; the OS frees it when the last
-    // handle closes.
-    let _ = std::fs::remove_file(&tmp);
+    // Keep `tmp`: it is the cache for a replay, and the rolling window removes
+    // it once this track is no longer current or next.
+    let _ = &tmp;
     match result {
         Ok(()) => {}
         Err(e) => {

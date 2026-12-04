@@ -211,3 +211,28 @@ Verified cold (empty cache):
 
 Window test: 4 dummy files -> 0 left after one play, log
 `window kept 1, dropped 4 file(s)`.
+
+## Latency targets (2026-12-04)
+
+| Case | Target | Measured |
+|---|---|---|
+| Cold start, nothing cached | under 3 s | **2.20 - 3.05 s** |
+| Warm, same track again | under 1 s | **0.008 s (8 ms)** |
+
+What got it there:
+
+- `PRIME_BYTES` 700 KB -> 120 KB: a FLAC needs its header and first frames, not
+  a megabyte. This alone took ~1.5 s off the cold start.
+- prime wait 3 s -> 0.8 s
+- the Soulseek search now starts **in parallel** with the Monochrome resolve, so
+  a slow host costs the wait it must cost and not that wait plus a search
+- a streamed track is spooled **into the library**, and the download keeps going
+  after playback starts; when the track ends the file is complete, so a replay is
+  a local read (8 ms instead of 3 s)
+- the blocking wait for a lossless copy dropped 150 s -> 4 s. A long block made
+  the Spotify UI look frozen; now it answers and the harvester keeps working.
+
+## Night mode
+
+`/control {"action":"stop"}` stops playback immediately; nothing plays unless a
+track is requested.

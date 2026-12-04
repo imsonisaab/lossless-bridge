@@ -84,7 +84,7 @@ impl Harvester {
             .client
             .post(format!("{}/searches", self.base))
             .header("X-API-Key", &self.key)
-            .json(&json!({"searchText": query, "searchTimeout": 12000}))
+            .json(&json!({"searchText": query, "searchTimeout": 8000}))
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -100,8 +100,8 @@ impl Harvester {
             .to_string();
 
         let mut responses: Vec<serde_json::Value> = Vec::new();
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(3000)).await;
+        for _ in 0..14 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
             let r: Vec<serde_json::Value> = match self
                 .client
                 .get(format!("{}/searches/{}/responses", self.base, id))

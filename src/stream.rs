@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Enough to cover decoder priming and the first moments of audio.
-pub const PRIME_BYTES: u64 = 700_000;
+/// Enough for the decoder to read a FLAC header and the first frames.
+/// A larger buffer buys nothing: rodio pulls samples as it needs them, and the
+/// file keeps filling behind it.
+pub const PRIME_BYTES: u64 = 120_000;
 
 #[derive(Default)]
 pub struct Progress {
@@ -117,8 +119,22 @@ pub fn spool(
         std::process::id(),
         Instant::now().elapsed().as_nanos()
     ));
+    spool_to(client, url, max_bytes, path)
+}
+
+/// Same, but the bytes land where the caller wants them. Streaming into the
+/// library means a repeat play is a local read instead of a second download.
+pub fn spool_to(
+    client: reqwest::Client,
+    url: String,
+    max_bytes: u64,
+    path: PathBuf,
+) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
     // The reader must be able to READ: `File::create` alone is write-only, and a
     // read on that fd fails with EBADF, which looks like an empty spool.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
