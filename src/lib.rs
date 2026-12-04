@@ -1,0 +1,53 @@
+//! lossless-core: native Rust replacement for the Spotify Lossless Bridge daemon.
+//!
+//! Same HTTP surface as `daemon.py` v2.4.0 on 127.0.0.1:19840, so the existing
+//! Spicetify extension loads against it without a change. Two things are gone:
+//! the per-resolve `openssl` subprocess (50-260 ms x2 per play) and the
+//! 143-237 ms audio-device probe that the old `do_status()` ran on every 600 ms
+//! poll. Output mode is detected off the request path; decryption is in-process.
+
+pub mod monochrome;
+pub mod player;
+pub mod resolver;
+pub mod server;
+
+use once_cell::sync::Lazy;
+
+pub const VERSION: &str = "0.1.0";
+
+pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/// Monochrome mirrors, refreshed hourly by `refresh_sources`.
+pub static SOURCES: Lazy<Vec<String>> = Lazy::new(|| {
+    vec!["https://tracks.monochrome.st".to_string()]
+});
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest client")
+}
+
+/// Re-read the mirror list the Python daemon cached in `sources.cache.json`.
+pub fn refresh_sources(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SOURCES.clone();
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return SOURCES.clone();
+    };
+    let Some(arr) = data.get("sources").and_then(|s| s.as_array()) else {
+        return SOURCES.clone();
+    };
+    let bases: Vec<String> = arr
+        .iter()
+        .filter_map(|s| s.get("base").and_then(|b| b.as_str()).map(String::from))
+        .collect();
+    if bases.is_empty() {
+        SOURCES.clone()
+    } else {
+        bases
+    }
+}

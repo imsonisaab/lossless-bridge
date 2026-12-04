@@ -1,0 +1,40 @@
+//! `lossless-core` binary: serves the bridge HTTP surface on 127.0.0.1:19840.
+
+use std::time::Duration;
+
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .init();
+
+    let port: u16 = std::env::var("LOSSLESS_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(lossless_core::server::DEFAULT_PORT);
+
+    let sources_path = std::env::var("LOSSLESS_SOURCES_CACHE")
+        .unwrap_or_else(|_| "sources.cache.json".to_string());
+    let bases = lossless_core::refresh_sources(&sources_path);
+    tracing::info!("sources: {} mirror(s)", bases.len());
+
+    // Keep the mirror list warm without ever touching the request path.
+    {
+        let bases = bases.clone();
+        tokio::spawn(async move {
+            let mut bases = bases;
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                let fresh = lossless_core::refresh_sources(&sources_path);
+                if !fresh.is_empty() {
+                    bases = fresh;
+                    tracing::info!("sources: refreshed");
+                }
+            }
+        });
+    }
+
+    lossless_core::server::serve(port).await
+}

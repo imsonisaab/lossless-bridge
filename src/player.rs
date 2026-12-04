@@ -1,0 +1,301 @@
+//! Playback for the lossless bridge.
+//!
+//! The Python daemon drove two headless VLC decks over HTTP ports 19841/19842 and
+//! crossfaded between them. That was most of its memory and all of its extra
+//! processes. Here one rodio sink plays the resolved stream in-process.
+//!
+//! Rodio's `OutputStream` and `Sink` are neither `Sync` nor safe to touch from an
+//! axum worker, so playback lives on its own thread and this module is only the
+//! handle to it: every call is a message. `probe` stays free of the thread and
+//! free of the device, so decoding can be verified without making a sound.
+
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+}
+
+impl State {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            State::Idle => "stopped",
+            State::Loading => "loading",
+            State::Playing => "playing",
+            State::Paused => "paused",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Meta {
+    pub title: String,
+    pub artist: String,
+    pub codec: String,
+    pub tier: String,
+    pub source: String,
+    pub bitrate_kbps: u32,
+    pub duration_ms: u64,
+    pub bit_depth: u8,
+    pub sample_rate: u32,
+}
+
+enum Cmd {
+    Play { bytes: Vec<u8>, meta: Meta, position_ms: u64, ack: Sender<Result<(), String>> },
+    Pause,
+    Resume,
+    Stop,
+    Volume(f32),
+    Scale(f32),
+    Seek(u64),
+    Snapshot(Sender<Snapshot>),
+}
+
+/// What a decode produced, measured without playing a sound.
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub bytes: usize,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub peak: f64,
+    pub samples_probed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub state: State,
+    pub position_ms: u64,
+    pub volume: f32,
+    pub meta: Meta,
+}
+
+pub struct Player {
+    tx: Mutex<Sender<Cmd>>,
+    generation: AtomicU64,
+}
+
+impl Player {
+    pub fn new() -> Arc<Self> {
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        thread::Builder::new()
+            .name("lossless-audio".into())
+            .spawn(move || audio_thread(rx))
+            .expect("spawn audio thread");
+
+        Arc::new(Self {
+            tx: Mutex::new(tx),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn send(&self, cmd: Cmd) {
+        // A dead audio thread must not take a request down with it.
+        if let Err(e) = self.tx.lock().send(cmd) {
+            tracing::warn!("audio thread gone: {e}");
+        }
+    }
+
+    /// Decode `bytes` and report what came out. Never opens the device.
+    pub fn probe(bytes: Vec<u8>) -> Result<ProbeResult, String> {
+        let len = bytes.len();
+        let decoder = Decoder::try_from(Cursor::new(bytes)).map_err(|e| format!("decode: {e}"))?;
+        let sample_rate = decoder.sample_rate();
+        let channels = decoder.channels() as u32;
+        let duration_ms = decoder
+            .total_duration()
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let mut peak = 0f32;
+        let mut samples: u64 = 0;
+        let cap = sample_rate as u64 * 4;
+        for s in decoder {
+            let v = s as f32;
+            if v.abs() > peak {
+                peak = v.abs();
+            }
+            samples += 1;
+            if samples >= cap {
+                break;
+            }
+        }
+
+        Ok(ProbeResult { bytes: len, duration_ms, sample_rate, channels, peak: peak as f64, samples_probed: samples })
+    }
+
+    pub fn play(&self, bytes: Vec<u8>, meta: Meta, position_ms: u64) -> Result<(), String> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.send(Cmd::Play { bytes, meta, position_ms, ack: ack_tx });
+        // The audio thread answers immediately after the sink takes the source.
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "audio thread did not answer".to_string())?
+    }
+
+    pub fn pause(&self) {
+        self.send(Cmd::Pause);
+    }
+    pub fn resume(&self) {
+        self.send(Cmd::Resume);
+    }
+    pub fn stop(&self) {
+        self.send(Cmd::Stop);
+        self.bump_generation();
+    }
+    pub fn set_volume(&self, v: f32) {
+        self.send(Cmd::Volume(v));
+    }
+    pub fn set_scale(&self, v: f32) {
+        self.send(Cmd::Scale(v));
+    }
+    pub fn seek(&self, ms: u64) {
+        self.send(Cmd::Seek(ms));
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::Snapshot(tx));
+        rx.recv_timeout(Duration::from_millis(600))
+            .unwrap_or(Snapshot {
+                state: State::Idle,
+                position_ms: 0,
+                volume: 1.0,
+                meta: Meta::default(),
+            })
+    }
+}
+
+/// The one place that owns the output device.
+fn audio_thread(rx: mpsc::Receiver<Cmd>) {
+    let mut stream: Option<OutputStream> = None;
+    let mut sink: Option<Sink> = None;
+    let mut state = State::Idle;
+    let mut meta = Meta::default();
+    let mut volume = 1.0f32;
+    let mut scale = 1.0f32;
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Play { bytes, meta: m, position_ms, ack } => {
+                let result = (|| -> Result<(), String> {
+                    let decoder =
+                        Decoder::try_from(Cursor::new(bytes)).map_err(|e| format!("decode: {e}"))?;
+                    if stream.is_none() {
+                        stream = Some(
+                            OutputStreamBuilder::open_default_stream()
+                                .map_err(|e| format!("audio device: {e}"))?,
+                        );
+                    }
+                    let handle = stream.as_ref().ok_or("no output stream")?;
+                    if let Some(old) = sink.take() {
+                        old.stop();
+                    }
+                    let s = Sink::connect_new(handle.mixer());
+                    s.set_volume(volume * scale);
+                    if position_ms > 0 {
+                        let _ = s.try_seek(Duration::from_millis(position_ms));
+                    }
+                    s.append(decoder);
+                    sink = Some(s);
+                    state = State::Playing;
+                    meta = m;
+                    Ok(())
+                })();
+                let _ = ack.send(result);
+            }
+            Cmd::Pause => {
+                if let Some(s) = sink.as_ref() {
+                    s.pause();
+                    state = State::Paused;
+                }
+            }
+            Cmd::Resume => {
+                if let Some(s) = sink.as_ref() {
+                    s.play();
+                    state = State::Playing;
+                }
+            }
+            Cmd::Stop => {
+                if let Some(s) = sink.take() {
+                    s.stop();
+                }
+                state = State::Idle;
+                meta = Meta::default();
+            }
+            Cmd::Volume(v) => {
+                volume = v.clamp(0.0, 1.0);
+                if let Some(s) = sink.as_ref() {
+                    s.set_volume(volume * scale);
+                }
+            }
+            Cmd::Scale(v) => {
+                scale = v.clamp(0.0, 1.0);
+                if let Some(s) = sink.as_ref() {
+                    s.set_volume(volume * scale);
+                }
+            }
+            Cmd::Seek(ms) => {
+                if let Some(s) = sink.as_ref() {
+                    let _ = s.try_seek(Duration::from_millis(ms));
+                }
+            }
+            Cmd::Snapshot(tx) => {
+                let _ = tx.send(Snapshot {
+                    state,
+                    position_ms: sink
+                        .as_ref()
+                        .map(|s| s.get_pos().as_millis() as u64)
+                        .unwrap_or(0),
+                    volume,
+                    meta: meta.clone(),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_rejects_garbage_without_panicking() {
+        assert!(Player::probe(b"not audio at all".to_vec()).is_err());
+    }
+
+    #[test]
+    fn state_strings_match_the_extension_contract() {
+        assert_eq!(State::Idle.as_str(), "stopped");
+        assert_eq!(State::Playing.as_str(), "playing");
+        assert_eq!(State::Paused.as_str(), "paused");
+    }
+
+    #[test]
+    fn snapshot_on_a_fresh_player_is_idle() {
+        // No device is opened just by asking for state.
+        let p = Player::new();
+        let s = p.snapshot();
+        assert_eq!(s.state, State::Idle);
+        assert_eq!(s.position_ms, 0);
+    }
+}
