@@ -85,7 +85,7 @@ pub struct AppState {
     pub client: reqwest::Client,
     /// host -> (bytes/sec, when measured). A probe costs a round trip, so the
     /// answer is reused for ten minutes; a host that got fast stays fast.
-    pub speeds: Mutex<std::collections::HashMap<String, (f64, Instant)>>,
+    pub speeds: Arc<Mutex<std::collections::HashMap<String, (f64, Instant)>>>,
     pub output: RwLock<OutputState>,
     pub cache: Mutex<LruCache<CacheKey, Cached>>,
     pub player: Arc<crate::player::Player>,
@@ -96,7 +96,7 @@ impl AppState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             client: crate::http_client(),
-            speeds: Mutex::new(std::collections::HashMap::new()),
+            speeds: Arc::new(Mutex::new(std::collections::HashMap::new())),
             output: RwLock::new(OutputState::default()),
             cache: Mutex::new(LruCache::new(RESOLVE_CACHE_MAX.try_into().unwrap())),
             player: crate::player::Player::new(),
@@ -409,40 +409,73 @@ async fn throughput(client: &reqwest::Client, url: &str) -> f64 {
     throughput_cached(client, url, None).await
 }
 
+/// One megabyte, because a 256 KB sample on these hosts reads 10 KB/s on a file
+/// that later sustains 400 KB/s. Two attempts, because the first request after a
+/// cold lookup is the slowest.
+/// How long to watch a stream before deciding it is too slow.
+const PROBE_WINDOW: Duration = Duration::from_millis(900);
+
 async fn throughput_cached(
     client: &reqwest::Client,
     url: &str,
     state: Option<&AppState>,
 ) -> f64 {
-    let host = url.split('/').nth(2).unwrap_or("").to_string();
-    if let Some(st) = state {
-        if let Some((v, at)) = st.speeds.lock().get(&host) {
+    let map = state.map(|s| Arc::clone(&s.speeds));
+    throughput_into(client, url, map).await
+}
+
+/// Measure a stream and record the verdict in `map`, when given.
+async fn throughput_into(
+    client: &reqwest::Client,
+    url: &str,
+    map: Option<Arc<Mutex<std::collections::HashMap<String, (f64, Instant)>>>>,
+) -> f64 {
+    // Keyed by track, not by host: on Monochrome one file sustains 460 KB/s
+    // while its neighbour crawls at 10 KB/s.
+    let host = url.to_string();
+    if let Some(m) = &map {
+        if let Some((v, at)) = m.lock().get(&host) {
             if at.elapsed() < Duration::from_secs(600) {
                 return *v;
             }
         }
     }
-    let started = Instant::now();
-    let resp = match client
+
+    // The clock starts at the FIRST BYTE, not at the request: these hosts take
+    // ~1 s to first byte, which would otherwise eat the whole sample window and
+    // make a 460 KB/s file look dead.
+    let mut resp = match client
         .get(url)
         .header("User-Agent", crate::USER_AGENT)
-        .header("Range", "bytes=0-262143")
-        .timeout(Duration::from_secs(6))
+        .header("Range", "bytes=0-2097151")
+        .timeout(Duration::from_secs(15))
         .send()
         .await
     {
         Ok(r) => r,
         Err(_) => return 0.0,
     };
-    let bytes = match resp.bytes().await {
-        Ok(b) => b.len() as f64,
-        Err(_) => return 0.0,
+
+    let first = match tokio::time::timeout(Duration::from_secs(6), resp.chunk()).await {
+        Ok(Ok(Some(c))) => c,
+        _ => return 0.0,
     };
-    let secs = started.elapsed().as_secs_f64().max(0.001);
-    let speed = bytes / secs;
-    if let Some(st) = state {
-        st.speeds.lock().insert(host, (speed, Instant::now()));
+
+    let mut received: u64 = first.len() as u64;
+    let deadline = Instant::now() + PROBE_WINDOW;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(deadline - Instant::now(), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => received += chunk.len() as u64,
+            Ok(Ok(None)) => break,
+            _ => break,
+        }
     }
+
+    let speed = received as f64 / PROBE_WINDOW.as_secs_f64();
+    if let Some(m) = &map {
+        m.lock().insert(host.clone(), (speed, Instant::now()));
+    }
+    tracing::debug!("speed: {} -> {:.0} KB/s", host, speed / 1024.0);
     speed
 }
 
@@ -457,23 +490,40 @@ async fn pick_playable(
     artist: &str,
     duration_ms: u32,
 ) -> Option<Resolved> {
+    // Never probe on the request path: these hosts take ~1 s to first byte and
+    // an unreliable one adds seconds of silence before a note. Use a verdict
+    // already learned, otherwise start the fast rung and learn in the background
+    // so the next play of this track can be lossless.
     let lossless = race_resolve(client, title, artist, duration_ms, OutputMode::Speakers).await;
+
     if let Some(res) = &lossless {
-        if res.codec == "FLAC" {
-            let speed = throughput_cached(client, &res.url, Some(state)).await;
-            tracing::info!("playback: lossless host {:.0} KB/s (need {:.0})", speed / 1024.0, FLAC_REALTIME_BPS / 1024.0);
-            if speed > FLAC_REALTIME_BPS * HEADROOM {
+        let known = state.speeds.lock().get(&res.url).map(|(v, _)| *v);
+        match known {
+            Some(speed) if speed > FLAC_REALTIME_BPS * HEADROOM => {
+                tracing::info!("playback: known {:.0} KB/s, lossless", speed / 1024.0);
                 return lossless;
             }
-            tracing::info!("playback: lossless too slow, using the 320 rung");
-        } else if throughput_cached(client, &res.url, Some(state)).await > AAC_REALTIME_BPS * HEADROOM {
-            return lossless;
+            Some(_) => {
+                tracing::info!("playback: known slow track, 320 rung");
+            }
+            None => {
+                tracing::info!("playback: unmeasured track, 320 now, probing in background");
+                let c = client.clone();
+                let url = res.url.clone();
+                let map = Arc::clone(&state.speeds);
+                // Fire and forget: the answer is only needed by the next play.
+                tokio::spawn(async move {
+                    let speed = throughput_into(&c, &url, Some(map)).await;
+                    tracing::info!("playback: background probe {:.0} KB/s", speed / 1024.0);
+                });
+            }
         }
     }
+
     race_resolve(client, title, artist, duration_ms, OutputMode::Bluetooth).await
 }
 
-/// Resolve → download → decode, then hand the PCM to the app's player.
+/// Resolve → download → decode/// Resolve → download → decode, then hand the PCM to the app's player.
 pub async fn play(
     State(st): State<Arc<AppState>>,
     body: axum::Json<PlayBody>,
@@ -506,7 +556,7 @@ pub async fn play(
     // rather than on a finished download: a 9.8 MB AAC used to cost ~9 s of
     // silence before the first sample.
     let (source, progress, tmp) = crate::stream::spool(st.client.clone(), res.url.clone(), 256 << 20);
-    if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(4500)) {
+    if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(3000)) {
         let p = progress.0.lock().unwrap();
         if let Some(err) = &p.failed {
             return (

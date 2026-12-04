@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Enough to cover decoder priming and the first moments of audio.
-pub const PRIME_BYTES: u64 = 1_500_000;
+pub const PRIME_BYTES: u64 = 700_000;
 
 #[derive(Default)]
 pub struct Progress {
