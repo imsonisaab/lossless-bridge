@@ -795,6 +795,45 @@ fn parse_range(v: &str) -> Option<(u64, Option<u64>)> {
     Some((start, end))
 }
 
+/// CORS for the Spicetify extension.
+///
+/// The page runs at https://xpui.app.spotify.com and fetches this server on
+/// 127.0.0.1, so every response needs an allow-origin header and every POST
+/// needs a preflight answer. Without this the extension sees a bare
+/// "Failed to fetch", which looks like the daemon being down.
+async fn cors(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::header;
+    // Answer preflight before routing: a preflight never reaches a handler, so
+    // routing it first would answer 405.
+    if req.method() == axum::http::Method::OPTIONS {
+        let mut resp = axum::response::Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type, range".parse().unwrap());
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, "86400".parse().unwrap());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        "GET, POST, OPTIONS".parse().unwrap(),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        "content-type, range".parse().unwrap(),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        "content-length, content-range, accept-ranges".parse().unwrap(),
+    );
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, "86400".parse().unwrap());
+    resp
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/status", get(status))
@@ -811,7 +850,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/stream/{id}", get(stream))
         .with_state(state)
+        .layer(axum::middleware::from_fn(cors))
 }
+
 
 pub async fn serve(port: u16) -> anyhow::Result<()> {
     let state = AppState::new();
