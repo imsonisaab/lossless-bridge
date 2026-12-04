@@ -12,17 +12,44 @@
 //! The Python version probed each host with a blocking call on a worker thread
 //! before searching; here the search call itself proves the mirror is alive, so
 //! the mirror costs one round trip instead of two.
+//!
+//! Candidate selection is deliberately strict, because a wrong pick plays the
+//! wrong song and a loose pick can drag in a lyric video, a live cut or a
+//! remix. In order:
+//!   1. ISRC, when both sides have one, is the primary match key — it is the
+//!      only field that identifies a recording rather than a name.
+//!   2. Artist agreement. An artist match outranks bit depth: a 24-bit rip of
+//!      the wrong artist is worse than a 16-bit rip of the right one.
+//!   3. Title agreement.
+//!   4. Bit depth, then duration.
+//! A candidate more than `DURATION_GUARD_MS` from Spotify's duration, or one
+//! whose title carries a version token the query never asked for, is dropped
+//! outright instead of being ranked.
 
 use std::time::Duration;
 
 use crate::resolver::Resolved;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_millis(1800);
-/// A candidate more than this far from Spotify's duration is a lyric video or
-/// a live cut, not the track.
-const DURATION_GUARD_MS: i64 = 25_000;
+/// A candidate more than this far from Spotify's duration is a different
+/// recording, not the track. 8 s absorbs fades and radio edits; the old 25 s
+/// guard was loose enough to accept a lyric video or a live cut.
+const DURATION_GUARD_MS: i64 = 8_000;
+
+/// Title tokens that mean "not the recording Spotify reported". A candidate
+/// carrying one the query did not ask for is rejected, not demoted.
+const VERSION_TOKENS: &[&str] = &[
+    "remix", "reprise", "live", "cover", "karaoke", "instrumental", "slowed", "sped", "extended",
+];
+
+/// FLAC depth assumed when the mirror does not report one; 16-bit is the floor
+/// a real FLAC release can have.
+const DEFAULT_BIT_DEPTH: u8 = 16;
 
 /// Search Monochrome and return the best FLAC candidate for `query`.
+///
+/// `isrc` may be empty: with no ISRC on the query side, or none on the
+/// candidate side, matching falls back to artist/title/duration.
 pub async fn search(
     client: &reqwest::Client,
     query: &str,
@@ -30,6 +57,36 @@ pub async fn search(
     wanted_artist: &str,
     wanted_title: &str,
 ) -> Option<Resolved> {
+    search_with_isrc(client, query, wanted_ms, wanted_artist, wanted_title, "").await
+}
+
+/// Same as [`search`], with the query's ISRC as an extra match key.
+pub async fn search_with_isrc(
+    client: &reqwest::Client,
+    query: &str,
+    wanted_ms: u32,
+    wanted_artist: &str,
+    wanted_title: &str,
+    wanted_isrc: &str,
+) -> Option<Resolved> {
+    // Tokens the caller explicitly asked for; a version token the query never
+    // mentioned disqualifies a candidate.
+    let mut allowed: Vec<String> = version_tokens(query);
+    for t in version_tokens(wanted_title) {
+        if !allowed.contains(&t) {
+            allowed.push(t);
+        }
+    }
+    let wanted_isrc = normalise_isrc(wanted_isrc);
+
+    let q = Query {
+        wanted_ms,
+        wanted_artist,
+        wanted_title,
+        wanted_isrc: &wanted_isrc,
+        allowed_tokens: &allowed,
+    };
+
     for base in crate::SOURCES.iter() {
         let url = format!(
             "{base}/search/tracks?q={}&limit=20",
@@ -55,66 +112,170 @@ pub async fn search(
             continue;
         };
 
-        let mut best: Option<(f64, Resolved)> = None;
+        let mut best: Option<(Score, Resolved)> = None;
 
         for t in items {
-            if t.get("playable").and_then(|p| p.as_bool()) == Some(false) {
-                continue;
-            }
             let Some(id) = t.get("id").and_then(|i| i.as_str()) else {
                 continue;
             };
 
-            let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let artists = t
-                .get("artistNames")
-                .and_then(|a| a.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-
-            // Monochrome reports duration in milliseconds.
-            let dur_ms = t
-                .get("duration")
-                .and_then(|d| d.as_i64())
-                .or_else(|| t.get("duration").and_then(|d| d.as_f64()).map(|f| f as i64))
-                .unwrap_or(0);
-
-            let dur_delta = if wanted_ms > 0 && dur_ms > 0 {
-                (dur_ms - wanted_ms as i64).abs()
-            } else {
-                0
-            };
-            if wanted_ms > 0 && dur_ms > 0 && dur_delta > DURATION_GUARD_MS {
+            // Unplayable, out of duration, a version token the query did not ask
+            // for, or a non-matching ISRC: not a candidate.
+            let Some(score) = candidate_score(t, &q) else {
                 continue;
-            }
-
-            let title_score = similarity(&normalise(title), &normalise(wanted_title));
-            let artist_score = similarity(&normalise(&artists), &normalise(wanted_artist));
-            let score = title_score * 60.0 + artist_score * 30.0
-                - (dur_delta as f64 / 1000.0).min(30.0);
+            };
 
             let stream = format!("{base}/track/{id}");
             let res = Resolved::new(stream, "Monochrome · FLAC lossless", "FLAC", 1000, "monochrome")
-                .with_depth(24, 44_100);
+                .with_depth(score.bit_depth, 44_100);
 
-            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            let keep = match &best {
+                Some((best_score, _)) => score.better_than(best_score),
+                None => true,
+            };
+            if keep {
                 best = Some((score, res));
             }
         }
 
-        // A negative score means every candidate was a worse match than nothing.
         if let Some((score, r)) = best {
-            if score > 0.0 {
+            // Nothing resembling the request at all is a miss, not an answer.
+            if score.artist_score + score.title_score > 0.0 {
                 return Some(r);
             }
         }
     }
     None
+}
+
+/// What the caller asked for, normalised once per resolve.
+struct Query<'a> {
+    wanted_ms: u32,
+    wanted_artist: &'a str,
+    wanted_title: &'a str,
+    wanted_isrc: &'a str,
+    allowed_tokens: &'a [String],
+}
+
+/// A ranked candidate: the fields that decide which recording is the right one.
+///
+/// `better_than` orders by ISRC first, then artist, then title, then bit depth,
+/// then duration proximity — an artist match always outranks bit depth.
+struct Score {
+    isrc_match: bool,
+    artist_score: f64,
+    title_score: f64,
+    bit_depth: u8,
+    dur_delta: i64,
+}
+
+impl Score {
+    fn better_than(&self, other: &Self) -> bool {
+        if self.isrc_match != other.isrc_match {
+            return self.isrc_match;
+        }
+        if self.artist_score != other.artist_score {
+            return self.artist_score > other.artist_score;
+        }
+        if self.title_score != other.title_score {
+            return self.title_score > other.title_score;
+        }
+        if self.bit_depth != other.bit_depth {
+            return self.bit_depth > other.bit_depth;
+        }
+        self.dur_delta < other.dur_delta
+    }
+}
+
+/// Read the identity of one search result, or `None` if it is unusable.
+fn candidate_score(t: &serde_json::Value, q: &Query<'_>) -> Option<Score> {
+    if t.get("playable").and_then(|p| p.as_bool()) == Some(false) {
+        return None;
+    }
+
+    let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let artists = t
+        .get("artistNames")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+
+    let isrc = normalise_isrc(t.get("isrc").and_then(|i| i.as_str()).unwrap_or(""));
+
+    // Duration in milliseconds, tolerating a seconds-valued field.
+    let dur_ms = t
+        .get("duration")
+        .and_then(|d| d.as_i64())
+        .or_else(|| t.get("duration").and_then(|d| d.as_f64()).map(|f| f as i64))
+        .unwrap_or(0);
+
+    let dur_delta = if q.wanted_ms > 0 && dur_ms > 0 {
+        (dur_ms - q.wanted_ms as i64).abs()
+    } else {
+        0
+    };
+    if q.wanted_ms > 0 && dur_ms > 0 && dur_delta > DURATION_GUARD_MS {
+        return None;
+    }
+
+    // Version tokens: a candidate must only carry the ones the query asked for.
+    for tok in version_tokens(title) {
+        if !q.allowed_tokens.contains(&tok) {
+            return None;
+        }
+    }
+
+    // ISRC is the primary key. A mismatch is a different recording outright.
+    let isrc_match = if !q.wanted_isrc.is_empty() && !isrc.is_empty() {
+        if q.wanted_isrc != isrc {
+            return None;
+        }
+        true
+    } else {
+        false
+    };
+
+    Some(Score {
+        isrc_match,
+        artist_score: similarity(&normalise(&artists), &normalise(q.wanted_artist)),
+        title_score: similarity(&normalise(title), &normalise(q.wanted_title)),
+        bit_depth: bit_depth(t),
+        dur_delta,
+    })
+}
+
+/// The candidate's FLAC bit depth, or [`DEFAULT_BIT_DEPTH`] when unreported.
+fn bit_depth(t: &serde_json::Value) -> u8 {
+    for key in ["bitDepth", "bit_depth"] {
+        if let Some(v) = t.get(key).and_then(|v| v.as_u64()) {
+            if (16..=32).contains(&v) {
+                return v as u8;
+            }
+        }
+    }
+    DEFAULT_BIT_DEPTH
+}
+
+/// Uppercase alphanumerics only, so `in-b1-17-00001` matches `INB1170000 1`.
+fn normalise_isrc(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Version tokens a string carries, as normalised word tokens.
+fn version_tokens(s: &str) -> Vec<String> {
+    normalise(s)
+        .split_whitespace()
+        .filter(|w| VERSION_TOKENS.contains(&w))
+        .map(String::from)
+        .collect()
 }
 
 fn normalise(s: &str) -> String {
@@ -150,6 +311,47 @@ fn similarity(a: &str, b: &str) -> f64 {
 mod tests {
     use super::*;
 
+    fn q<'a>(
+        _query: &'a str,
+        ms: u32,
+        artist: &'a str,
+        title: &'a str,
+        isrc: &'a str,
+        allowed: &'a [String],
+    ) -> Query<'a> {
+        Query {
+            wanted_ms: ms,
+            wanted_artist: artist,
+            wanted_title: title,
+            wanted_isrc: isrc,
+            allowed_tokens: allowed,
+        }
+    }
+
+    /// A search result carrying the fields Monochrome actually returns.
+    fn track(
+        title: &str,
+        artists: &[&str],
+        dur_ms: i64,
+        isrc: &str,
+        playable: bool,
+        bit_depth: u8,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": "id-1",
+            "title": title,
+            "artistNames": artists,
+            "duration": dur_ms,
+            "isrc": isrc,
+            "playable": playable,
+            "bitDepth": bit_depth,
+        })
+    }
+
+    fn no_allowed() -> Vec<String> {
+        Vec::new()
+    }
+
     #[test]
     fn exact_match_scores_one() {
         assert_eq!(similarity("kesariya", "kesariya"), 1.0);
@@ -169,5 +371,155 @@ mod tests {
     #[test]
     fn normalise_strips_punctuation() {
         assert_eq!(normalise("Starboy (feat. Daft Punk)"), "starboy feat daft punk");
+    }
+
+    #[test]
+    fn isrc_mismatch_is_rejected() {
+        // Same name, different recording: only the ISRC knows that.
+        let t = track("Kesariya", &["Arijit Singh"], 268_000, "INB122100001", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "INB122199999", &none);
+        assert!(candidate_score(&t, &qq).is_none());
+    }
+
+    #[test]
+    fn isrc_is_not_outranked_by_bit_depth() {
+        // Same name and artist, different recording: only the ISRC knows which
+        // one was asked for, so the non-matching 24-bit cut is not even a
+        // candidate and the 16-bit matching one wins.
+        let matching = track("Kesariya", &["Arijit Singh"], 268_000, "INB122100002", true, 16);
+        let other = track("Kesariya", &["Arijit Singh"], 268_000, "INB122100001", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "INB122100002", &none);
+
+        let sm = candidate_score(&matching, &qq).expect("matching candidate");
+        assert!(sm.isrc_match);
+        assert_eq!(sm.bit_depth, 16);
+
+        let so = candidate_score(&other, &qq);
+        assert!(so.is_none(), "a different ISRC is a different recording");
+    }
+
+    #[test]
+    fn isrc_without_query_or_candidate_falls_back() {
+        // Neither side has one: fuzzy matching still runs.
+        let t = track("Kesariya", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        let s = candidate_score(&t, &qq).expect("candidate");
+        assert!(!s.isrc_match);
+        assert_eq!(s.artist_score, 1.0);
+        assert_eq!(s.title_score, 1.0);
+    }
+
+    #[test]
+    fn duration_drift_within_eight_seconds_is_accepted() {
+        let t = track("Kesariya", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 260_500, "Arijit Singh", "Kesariya", "", &none);
+        assert!(candidate_score(&t, &qq).is_some());
+    }
+
+    #[test]
+    fn duration_drift_beyond_eight_seconds_is_rejected() {
+        let t = track("Kesariya", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 250_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(candidate_score(&t, &qq).is_none());
+    }
+
+    #[test]
+    fn live_cut_is_rejected_unless_asked_for() {
+        let t = track("Kesariya (Live)", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(candidate_score(&t, &qq).is_none());
+    }
+
+    #[test]
+    fn remix_is_rejected_unless_asked_for() {
+        let t = track("Kesariya (Remix)", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(candidate_score(&t, &qq).is_none());
+    }
+
+    #[test]
+    fn every_version_token_is_detected() {
+        let none = no_allowed();
+        for tok in VERSION_TOKENS {
+            let title = format!("Kesariya ({tok})");
+            let t = track(&title, &["Arijit Singh"], 268_000, "", true, 24);
+            let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+            assert!(candidate_score(&t, &qq).is_none(), "{tok} was not rejected");
+        }
+    }
+
+    #[test]
+    fn requested_version_token_is_allowed() {
+        let t = track("Kesariya (Remix)", &["Arijit Singh"], 268_000, "", true, 24);
+        let allowed = version_tokens("kesariya remix");
+        let qq = q(
+            "kesariya remix",
+            268_000,
+            "Arijit Singh",
+            "Kesariya (Remix)",
+            "",
+            &allowed,
+        );
+        assert!(candidate_score(&t, &qq).is_some());
+    }
+
+    #[test]
+    fn version_token_inside_a_word_is_not_a_token() {
+        // "deliver" contains "live"; only whole words count.
+        let t = track("Deliver", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("deliver", 268_000, "Arijit Singh", "Deliver", "", &none);
+        assert!(candidate_score(&t, &qq).is_some());
+    }
+
+    #[test]
+    fn artist_match_outranks_bit_depth() {
+        // The 16-bit cut is by the right artist; the 24-bit one is not.
+        let right = track("Kesariya", &["Arijit Singh"], 268_000, "", true, 16);
+        let wrong = track("Kesariya", &["Pritam"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        let sr = candidate_score(&right, &qq).unwrap();
+        let sw = candidate_score(&wrong, &qq).unwrap();
+        assert!(sr.artist_score > sw.artist_score);
+        assert!(sr.bit_depth < sw.bit_depth);
+        assert!(sr.better_than(&sw));
+    }
+
+    #[test]
+    fn unplayable_is_rejected() {
+        let t = track("Kesariya", &["Arijit Singh"], 268_000, "", false, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(candidate_score(&t, &qq).is_none());
+    }
+
+    #[test]
+    fn bit_depth_defaults_when_unreported() {
+        let t = serde_json::json!({"id": "x", "title": "Kesariya", "artistNames": ["Arijit Singh"]});
+        assert_eq!(bit_depth(&t), DEFAULT_BIT_DEPTH);
+    }
+
+    #[test]
+    fn isrc_normalises_punctuation_and_case() {
+        assert_eq!(normalise_isrc("in-b1 22-100001"), normalise_isrc("INB122100001"));
+    }
+
+    #[test]
+    fn partial_artist_still_beats_title_only() {
+        let a = track("Kesariya", &["Arijit Singh, Pritam"], 268_000, "", true, 24);
+        let b = track("Kesariya", &["Someone Else"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        let sa = candidate_score(&a, &qq).unwrap();
+        let sb = candidate_score(&b, &qq).unwrap();
+        assert!(sa.better_than(&sb));
     }
 }

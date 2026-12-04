@@ -1,10 +1,14 @@
 //! lossless-core: native Rust replacement for the Spotify Lossless Bridge daemon.
 //!
 //! Same HTTP surface as `daemon.py` v2.4.0 on 127.0.0.1:19840, so the existing
-//! Spicetify extension loads against it without a change. Two things are gone:
-//! the per-resolve `openssl` subprocess (50-260 ms x2 per play) and the
+//! Spicetify extension loads against it without a change. Three things are gone:
+//! the per-resolve `openssl` subprocess (50-260 ms x2 per play), the
 //! 143-237 ms audio-device probe that the old `do_status()` ran on every 600 ms
-//! poll. Output mode is detected off the request path; decryption is in-process.
+//! poll, and the JioSaavn/AAC tier. Output mode is detected off the request path.
+//!
+//! Every candidate the resolver can produce is lossless: rodio's `mp4` and `mp3`
+//! decoders are disabled so an AAC body can no longer be served as a `.flac`
+//! file, and the only search provider left is Monochrome.
 
 pub mod harvester;
 pub mod library;

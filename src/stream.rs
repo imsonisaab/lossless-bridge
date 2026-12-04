@@ -5,10 +5,22 @@
 //! Here the body is spooled to a temp file by a background task while rodio
 //! reads it, blocking at end-of-file until more bytes arrive. Playback starts
 //! after `PRIME_BYTES`, so time-to-first-sample is a buffer, not a download.
+//!
+//! The spool is atomic, verified and cancellable:
+//!   * the writer writes to `downloads/incomplete/<id>.part` and only
+//!     `rename()`s it to the final path once the body is complete AND starts
+//!     with `fLaC`, so a half-written file is never visible as complete;
+//!   * the reader and the writer share ONE open file handle (a `try_clone` of
+//!     the same inode) - the writer never re-opens by path, so a rolling-window
+//!     unlink cannot leave the reader on a 0-byte unlinked inode;
+//!   * a newer `/play` flips the cancel flag and the writer stops;
+//!   * no `expect()`/`unwrap()` in the spool path can abort the process (the
+//!     release profile is `panic = "abort"`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +28,15 @@ use std::time::{Duration, Instant};
 /// A larger buffer buys nothing: rodio pulls samples as it needs them, and the
 /// file keeps filling behind it.
 pub const PRIME_BYTES: u64 = 120_000;
+
+/// A FLAC stream starts with this four-byte marker. Anything else is not a
+/// lossless FLAC body and must never be played or cached.
+const FLAC_MAGIC: [u8; 4] = *b"fLaC";
+
+/// How long an EOF seek waits for the writer to finish before giving up and
+/// reporting the bytes that arrived. Bounded so a stalled writer cannot wedge a
+/// decode forever.
+const EOF_SEEK_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Progress {
@@ -25,7 +46,10 @@ pub struct Progress {
 }
 
 pub struct Growing {
-    file: File,
+    /// `None` only on a failed spool: the `failed` flag is checked before the
+    /// file is touched, so a reader never needs a handle that could not be
+    /// opened (disk full) - and no `expect` is left to abort the process.
+    file: Option<File>,
     path: PathBuf,
     shared: Arc<(Mutex<Progress>, Condvar)>,
     pos: u64,
@@ -36,14 +60,16 @@ impl Growing {
     pub fn wait_primed(shared: &Arc<(Mutex<Progress>, Condvar)>, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         let (lock, cv) = &**shared;
-        let mut p = lock.lock().unwrap();
+        let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
         while p.written < PRIME_BYTES && !p.done && p.failed.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 // Not fatal: play whatever arrived rather than show an error.
                 return p.written > 0;
             }
-            let (next, _) = cv.wait_timeout(p, left).unwrap();
+            let (next, _) = cv
+                .wait_timeout(p, left)
+                .unwrap_or_else(|e| e.into_inner());
             p = next;
         }
         p.written > 0
@@ -54,21 +80,27 @@ impl Read for Growing {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (lock, cv) = &*self.shared;
         loop {
-            let p = lock.lock().unwrap();
+            let p = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = &p.failed {
                 return Err(io::Error::new(io::ErrorKind::Other, e.clone()));
             }
             if self.pos < p.written {
                 drop(p);
-                self.file.seek(SeekFrom::Start(self.pos))?;
-                let n = self.file.read(buf)?;
+                // Only reachable on a live spool, where a handle exists.
+                let file = self.file.as_mut().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Other, "spool file unavailable")
+                })?;
+                file.seek(SeekFrom::Start(self.pos))?;
+                let n = file.read(buf)?;
                 self.pos += n as u64;
                 return Ok(n);
             }
             if p.done {
                 return Ok(0);
             }
-            let _ = cv.wait_timeout(p, Duration::from_millis(200)).unwrap();
+            let _ = cv
+                .wait_timeout(p, Duration::from_millis(200))
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -84,25 +116,41 @@ impl Seek for Growing {
                 // the end before it can even identify the container. While the
                 // spool is still filling, the real end is unknown: wait for it
                 // rather than reporting a truncated length, which makes the
-                // probe fail with "Unrecognized format".
+                // probe fail with "Unrecognized format". Bounded so a stalled
+                // writer cannot wedge the decoder forever.
                 let (lock, cv) = &*self.shared;
-                let deadline = Instant::now() + Duration::from_secs(30);
-                let mut p = lock.lock().unwrap();
+                let deadline = Instant::now() + EOF_SEEK_BUDGET;
+                let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !p.done && p.failed.is_none() {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         break;
                     }
-                    let (next, _) = cv.wait_timeout(p, left).unwrap();
+                    let (next, _) = cv
+                        .wait_timeout(p, left)
+                        .unwrap_or_else(|e| e.into_inner());
                     p = next;
                 }
                 p.written
             }
         };
         self.pos = target;
-        self.file.seek(SeekFrom::Start(target))?;
+        if let Some(file) = self.file.as_mut() {
+            file.seek(SeekFrom::Start(target))?;
+        }
         Ok(target)
     }
+}
+
+/// Where the spool body comes from. `Chunks` is the test seam: the writer loop
+/// is identical for a real HTTP body and a scripted one.
+enum Body {
+    Http {
+        client: reqwest::Client,
+        url: String,
+    },
+    #[cfg(test)]
+    Chunks(Vec<Vec<u8>>),
 }
 
 /// Spool `url` into a temp file, returning a reader that tracks the writer.
@@ -124,121 +172,485 @@ pub fn spool(
 
 /// Same, but the bytes land where the caller wants them. Streaming into the
 /// library means a repeat play is a local read instead of a second download.
+///
+/// The destination is the *final* cache path: the body is written to a sibling
+/// `incomplete/<name>.part` and atomically `rename()`d into place only once it
+/// is complete and starts with `fLaC`.
 pub fn spool_to(
     client: reqwest::Client,
     url: String,
     max_bytes: u64,
     path: PathBuf,
 ) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
-    // The reader must be able to READ: `File::create` alone is write-only, and a
-    // read on that fd fails with EBADF, which looks like an empty spool.
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .expect("temp file");
-    let reader_file = file.try_clone().expect("clone temp file");
+    spool_to_cancel(client, url, max_bytes, path, None)
+}
 
+/// Full form: `cancel`, when set, stops the writer as soon as a newer `/play`
+/// lands (the play generation changed).
+pub fn spool_to_cancel(
+    client: reqwest::Client,
+    url: String,
+    max_bytes: u64,
+    path: PathBuf,
+    cancel: Option<Arc<AtomicBool>>,
+) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
     let shared: Arc<(Mutex<Progress>, Condvar)> =
         Arc::new((Mutex::new(Progress::default()), Condvar::new()));
-    let writer_shared = Arc::clone(&shared);
-    let writer_path = path.clone();
 
-    std::thread::Builder::new()
+    // The spool is written under `incomplete/` and renamed into `path` only when
+    // the whole body has arrived and verified, so a reader (or a replay) never
+    // sees a half-written file at `path`, and the rolling window never unlinks a
+    // file a reader is mid-way through.
+    let parent = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let incomplete_dir = parent.join("incomplete");
+    let unique = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos(),
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("spool")
+    );
+    let part_path = incomplete_dir.join(format!("{unique}.part"));
+
+    // The reader and the writer share ONE open handle: `try_clone` dups the same
+    // file description (same inode), so the writer never re-opens by path. A
+    // rolling-window unlink of the final path can no longer leave the reader on
+    // a 0-byte unlinked inode.
+    let file = match open_part(&incomplete_dir, &part_path) {
+        Ok(f) => f,
+        Err(e) => {
+            fail(&shared, e);
+            return failed_growing(shared, path);
+        }
+    };
+    let writer_file = match file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            fail(&shared, format!("clone: {e}"));
+            let _ = std::fs::remove_file(&part_path);
+            return failed_growing(shared, path);
+        }
+    };
+
+    let writer_shared = Arc::clone(&shared);
+    let final_path = path.clone();
+    let body = Body::Http { client, url };
+    let writer_part = part_path.clone();
+
+    // Spawn failure must not abort the process (`panic = "abort"` in release).
+    let spawned = std::thread::Builder::new()
         .name("lossless-spool".into())
         .spawn(move || {
-            use std::io::Write;
-            let mut f = match OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&writer_path)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    let (l, cv) = &*writer_shared;
-                    l.lock().unwrap().failed = Some(format!("temp file: {e}"));
-                    cv.notify_all();
-                    return;
-                }
-            };
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let Ok(rt) = rt else {
-                let (l, cv) = &*writer_shared;
-                l.lock().unwrap().failed = Some("no runtime".into());
-                cv.notify_all();
-                return;
-            };
-            rt.block_on(async move {
-                let resp = client
-                    .get(&url)
-                    .header("User-Agent", crate::USER_AGENT)
-                    .timeout(Duration::from_secs(120))
-                    .send()
-                    .await;
-                let mut resp = match resp {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let (l, cv) = &*writer_shared;
-                        l.lock().unwrap().failed = Some(format!("fetch: {e}"));
-                        cv.notify_all();
-                        return;
-                    }
-                };
-                tracing::info!("spool: response {} for {}", resp.status(), &url[..url.len().min(60)]);
-                let mut total = 0u64;
-                loop {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
-                            if f.write_all(&chunk).is_err() {
-                                break;
-                            }
-                            total += chunk.len() as u64;
-                            if total == chunk.len() as u64 {
-                                tracing::info!("spool: first chunk {} bytes", chunk.len());
-                            }
-                            {
-                                let (l, cv) = &*writer_shared;
-                                l.lock().unwrap().written = total;
-                                cv.notify_all();
-                            }
-                            if total >= max_bytes {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            let (l, cv) = &*writer_shared;
-                            l.lock().unwrap().failed = Some(format!("body: {e}"));
-                            cv.notify_all();
-                            return;
-                        }
-                    }
-                }
-                let _ = f.flush();
-                tracing::info!("spool: finished at {} bytes", total);
-                let (l, cv) = &*writer_shared;
-                l.lock().unwrap().done = true;
-                cv.notify_all();
-            });
-        })
-        .expect("spawn spool thread");
+            // `writer_file` is dropped at the end of this closure, closing the
+            // writer's handle; the reader keeps its own clone and can still read
+            // every byte that was written.
+            run_writer(
+                writer_shared,
+                writer_file,
+                final_path,
+                writer_part,
+                body,
+                max_bytes,
+                cancel,
+            );
+        });
+    if spawned.is_err() {
+        fail(&shared, "spawn".to_string());
+        let _ = std::fs::remove_file(&part_path);
+        return failed_growing(shared, path);
+    }
 
     (
         Growing {
-            file: reader_file,
-            path: path.clone(),
+            file: Some(file),
+            path,
             shared: Arc::clone(&shared),
             pos: 0,
         },
         shared,
-        path,
+        part_path,
     )
+}
+
+/// Mark progress failed and wake any waiter.
+fn fail(shared: &Arc<(Mutex<Progress>, Condvar)>, msg: String) {
+    let (l, cv) = &**shared;
+    l.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(msg);
+    cv.notify_all();
+}
+
+/// Open (creating parents) the `.part` file for read+write. Never panics.
+fn open_part(incomplete_dir: &Path, part_path: &Path) -> Result<File, String> {
+    std::fs::create_dir_all(incomplete_dir).map_err(|e| format!("incomplete dir: {e}"))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(part_path)
+        .map_err(|e| format!("temp file: {e}"))
+}
+
+/// Build a `Growing` whose progress is already marked failed, over a fresh
+/// throwaway handle so reads return the error rather than blocking.
+fn failed_growing(
+    shared: Arc<(Mutex<Progress>, Condvar)>,
+    path: PathBuf,
+) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
+    // No file: nothing could be opened (that is WHY it failed). The callers
+    // check `failed` via `wait_primed` / `read` before touching a handle, so a
+    // `None` here never becomes a panic - it becomes the reported error.
+    let returned = path.clone();
+    (
+        Growing {
+            file: None,
+            path,
+            shared: Arc::clone(&shared),
+            pos: 0,
+        },
+        shared,
+        returned,
+    )
+}
+
+/// Drive the spool: fetch (or replay) the body into `writer_file`, updating
+/// `shared.written` as bytes land, then verify and promote. `cancel` stops the
+/// loop the moment a newer `/play` arrives.
+fn run_writer(
+    shared: Arc<(Mutex<Progress>, Condvar)>,
+    mut writer_file: File,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    body: Body,
+    max_bytes: u64,
+    cancel: Option<Arc<AtomicBool>>,
+) {
+    use std::io::Write;
+
+    // A cancellation that landed before the writer even started.
+    if cancelled(&cancel) {
+        fail(&shared, "cancelled".into());
+        let _ = std::fs::remove_file(&part_path);
+        return;
+    }
+
+    let outcome: Result<u64, String> = match body {
+        Body::Http { client, url } => fetch_to(
+            &client,
+            &url,
+            &mut writer_file,
+            &shared,
+            max_bytes,
+            &cancel,
+        ),
+        #[cfg(test)]
+        Body::Chunks(chunks) => {
+            let mut total = 0u64;
+            let mut ok = true;
+            for chunk in chunks {
+                if cancelled(&cancel) {
+                    ok = false;
+                    break;
+                }
+                if writer_file.write_all(&chunk).is_err() {
+                    ok = false;
+                    break;
+                }
+                total += chunk.len() as u64;
+                {
+                    let (l, cv) = &*shared;
+                    l.lock().unwrap_or_else(|e| e.into_inner()).written = total;
+                    cv.notify_all();
+                }
+                if total >= max_bytes {
+                    break;
+                }
+            }
+            if ok {
+                Ok(total)
+            } else {
+                Err("cancelled".into())
+            }
+        }
+    };
+
+    let total = match outcome {
+        Ok(t) => t,
+        Err(e) => {
+            // Cancelled, truncated or errored: never promote a partial body.
+            fail(&shared, e);
+            let _ = std::fs::remove_file(&part_path);
+            return;
+        }
+    };
+
+    if let Err(e) = writer_file.flush() {
+        fail(&shared, format!("flush: {e}"));
+        let _ = std::fs::remove_file(&part_path);
+        return;
+    }
+    // Close the writer's handle before the rename so the file is fully on disk.
+    drop(writer_file);
+
+    // Verify the magic and promote atomically. `finalize` marks `done` (on
+    // success) or `failed` (on a bad body / failed rename) and unlinks on error.
+    let _ = finalize(shared, part_path, final_path);
+    let _ = total;
+}
+
+/// Fetch `url` and stream the body into `writer_file`, returning the byte count
+/// or an error string. A non-success HTTP status is a failure - the error body
+/// is never written to disk.
+fn fetch_to(
+    client: &reqwest::Client,
+    url: &str,
+    writer_file: &mut File,
+    shared: &Arc<(Mutex<Progress>, Condvar)>,
+    max_bytes: u64,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> Result<u64, String> {
+    use std::io::Write;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("no runtime: {e}"))?;
+    rt.block_on(async {
+        let resp = client
+            .get(url)
+            .header("User-Agent", crate::USER_AGENT)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("fetch: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("http {}", resp.status()));
+        }
+        tracing::info!(
+            "spool: response {} for {}",
+            resp.status(),
+            &url[..url.len().min(60)]
+        );
+
+        let mut resp = resp;
+        let mut total = 0u64;
+        loop {
+            if cancelled(cancel) {
+                return Err("cancelled".into());
+            }
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if writer_file.write_all(&chunk).is_err() {
+                        return Err("write".into());
+                    }
+                    total += chunk.len() as u64;
+                    if total == chunk.len() as u64 {
+                        tracing::info!("spool: first chunk {} bytes", chunk.len());
+                    }
+                    {
+                        let (l, cv) = &**shared;
+                        l.lock().unwrap_or_else(|e| e.into_inner()).written = total;
+                        cv.notify_all();
+                    }
+                    if total >= max_bytes {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format!("body: {e}")),
+            }
+        }
+        Ok(total)
+    })
+}
+
+fn cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
+}
+
+/// Verify the first four bytes are `fLaC`; on success atomically rename the
+/// partial into `final_path`. On failure mark progress failed and unlink.
+fn finalize(
+    shared: Arc<(Mutex<Progress>, Condvar)>,
+    part_path: PathBuf,
+    final_path: PathBuf,
+) -> bool {
+    if !file_has_flac_magic(&part_path) {
+        fail(&shared, "not a FLAC stream (missing fLaC magic)".into());
+        let _ = std::fs::remove_file(&part_path);
+        return false;
+    }
+    if let Some(parent) = final_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::rename(&part_path, &final_path) {
+        Ok(()) => {
+            let (l, cv) = &*shared;
+            l.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+            cv.notify_all();
+            true
+        }
+        Err(e) => {
+            fail(&shared, format!("promote: {e}"));
+            let _ = std::fs::remove_file(&part_path);
+            false
+        }
+    }
+}
+
+/// Read up to four bytes and compare to `fLaC`. A short read is a failure.
+fn file_has_flac_magic(path: &Path) -> bool {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut head = [0u8; 4];
+    matches!(f.read(&mut head), Ok(4) if head == FLAC_MAGIC)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A body that does not start with `fLaC` must be rejected: the partial is
+    /// unlinked, progress is marked failed, and the caller sees no source.
+    #[test]
+    fn non_flac_is_rejected_and_unlinked() {
+        let dir = std::env::temp_dir().join(format!("lossless-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("bad.part");
+        let final_path = dir.join("bad.flac");
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        let mut f = File::create(&part).unwrap();
+        f.write_all(b"ID3\x04not-a-flac-stream").unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let ok = finalize(shared.clone(), part.clone(), final_path.clone());
+        assert!(!ok, "non-fLaC body must not be promoted to a playable file");
+        assert!(!part.exists(), "rejected partial must be unlinked");
+        assert!(!final_path.exists(), "no playable file may appear for a bad body");
+        assert!(shared.0.lock().unwrap().failed.is_some(), "progress must be marked failed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A writer that cannot complete the write (e.g. disk full / read-only target)
+    /// must report failure, not success, and must not leave a file visible as
+    /// complete.
+    #[test]
+    fn truncated_write_reports_failure() {
+        let dir = std::env::temp_dir().join(format!("lossless-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("t.part");
+        let final_path = dir.join("t.flac");
+
+        // Open the target read-only: every write then fails, simulating a full
+        // disk. This is the "truncated write" case - the body never fully lands,
+        // so the writer must report failure rather than promote a partial file.
+        File::create(&part).unwrap();
+        let read_only = OpenOptions::new().read(true).open(&part).unwrap();
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        let writer_shared = Arc::clone(&shared);
+        let part_c = part.clone();
+        let final_c = final_path.clone();
+        let handle = std::thread::spawn(move || {
+            let f = read_only;
+            run_writer(
+                writer_shared,
+                f,
+                final_c,
+                part_c,
+                Body::Chunks(vec![b"fLaC".to_vec(), vec![0u8; 8]]),
+                1 << 20,
+                None,
+            );
+        });
+        handle.join().unwrap();
+
+        let p = shared.0.lock().unwrap();
+        assert!(p.failed.is_some(), "a truncated write must report failure");
+        assert!(!p.done, "a truncated write must not be marked done");
+        drop(p);
+        assert!(
+            !Growing::wait_primed(&shared, Duration::from_millis(50)),
+            "a truncated spool must not present a playable source"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Flipping the cancellation flag must stop the writer mid-stream and it
+    /// must report failure, never success.
+    #[test]
+    fn cancel_flag_stops_writer() {
+        let dir = std::env::temp_dir().join(format!("lossless-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("c.part");
+        let final_path = dir.join("c.flac");
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        let cancel = Arc::new(AtomicBool::new(true)); // already cancelled
+        let writer_shared = Arc::clone(&shared);
+        let cancel_writer = Arc::clone(&cancel);
+        let part_c = part.clone();
+        let final_c = final_path.clone();
+        let handle = std::thread::spawn(move || {
+            let f = OpenOptions::new().write(true).create(true).truncate(true).open(&part_c).unwrap();
+            run_writer(
+                writer_shared,
+                f,
+                final_c,
+                part_c,
+                Body::Chunks(vec![b"fLaC".to_vec(), vec![0u8; 64]]),
+                1 << 20,
+                Some(cancel_writer),
+            );
+        });
+        handle.join().unwrap();
+
+        let p = shared.0.lock().unwrap();
+        assert!(p.failed.is_some(), "a cancelled spool must report failure");
+        assert!(!p.done, "a cancelled spool must not be marked done");
+        drop(p);
+        assert!(!part.exists(), "cancelled partial must be unlinked");
+        assert!(!final_path.exists(), "a cancelled spool must not promote a file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The magic check accepts a real `fLaC` header and rejects a short file.
+    #[test]
+    fn magic_check_accepts_flac_and_rejects_short() {
+        let dir = std::env::temp_dir().join(format!("lossless-magic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good.part");
+        let mut f = File::create(&good).unwrap();
+        f.write_all(b"fLaC\x00\x00\x00\x22").unwrap();
+        drop(f);
+        assert!(file_has_flac_magic(&good), "fLaC header must pass");
+
+        let short = dir.join("short.part");
+        let mut f = File::create(&short).unwrap();
+        f.write_all(b"fLa").unwrap();
+        drop(f);
+        assert!(!file_has_flac_magic(&short), "a short file must fail");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

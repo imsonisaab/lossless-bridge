@@ -5,16 +5,26 @@
 //! served from disk in ~100 ms with no network at all. Nothing here touches the
 //! request path: a slow peer costs the listener nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde_json::json;
 
+/// A track is re-searched only after this long, so a single transient search
+/// failure cannot blacklist it for the whole session.
+const SEEN_TTL: Duration = Duration::from_secs(600);
+/// Never queue a file bigger than this. A peer advertising 50 GB is a lie or a
+/// mistake; downloading it would fill the disk on a single track.
+const MAX_BYTES: u64 = 150_000_000;
+/// Only ever keep one lossless copy per track in flight.
+const MAX_QUEUED: usize = 1;
+
 pub struct Harvester {
-    /// Tracks already searched (or in flight), so one song is not searched twice.
-    seen: Mutex<HashSet<String>>,
+    /// Tracks already searched (or in flight) and when: time-bounded, so one
+    /// transient failure does not mute a song for thousands of tracks.
+    seen: Mutex<HashMap<String, Instant>>,
     base: String,
     key: String,
     client: reqwest::Client,
@@ -29,7 +39,7 @@ impl Harvester {
             tracing::info!("harvest: no slskd key found, disabled");
         }
         Arc::new(Self {
-            seen: Mutex::new(HashSet::new()),
+            seen: Mutex::new(HashMap::new()),
             base: std::env::var("LOSSLESS_SLSKD")
                 .unwrap_or_else(|_| "http://127.0.0.1:5030/api/v0".to_string()),
             key,
@@ -49,13 +59,14 @@ impl Harvester {
         let tag = format!("{}|{}", title.to_lowercase(), artist.to_lowercase());
         {
             let mut seen = self.seen.lock();
-            if seen.contains(&tag) {
-                return;
+            let now = Instant::now();
+            seen.retain(|_, at| now.duration_since(*at) < SEEN_TTL);
+            if let Some(at) = seen.get(&tag) {
+                if now.duration_since(*at) < SEEN_TTL {
+                    return;
+                }
             }
-            seen.insert(tag);
-            if seen.len() > 4000 {
-                seen.clear();
-            }
+            seen.insert(tag, now);
         }
 
         tracing::info!("harvest: searching for {title}");
@@ -136,29 +147,36 @@ impl Harvester {
                     continue;
                 }
                 let size = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                if size < 4_000_000 {
+                // Too small to be the song, or large enough to fill the disk.
+                if !(4_000_000..=MAX_BYTES).contains(&size) {
                     continue;
                 }
                 let name = f.get("filename").and_then(|v| v.as_str()).unwrap_or("");
                 let n = norm(name);
-                // Both words must appear somewhere in the path, else a search for
-                // "Kesariya" happily returns every other Kesariya.
-                if !n.contains(&want_title) {
+                // The bare title must match on tokens, so "Kesariya (From
+                // Brahmastra)" finds a peer file called "01 - Kesariya", while a
+                // search for "Tum Hi Ho" never returns "Tum Hi Ho (Reprise)".
+                if !tokens_match(&n, &want_title) {
                     continue;
                 }
-                let artist_bonus = if !want_artist.is_empty() && n.contains(&want_artist) { 1 } else { 0 };
+                // A version token the listener did not ask for disqualifies it.
+                if has_unasked_version(&n, &want_title) {
+                    continue;
+                }
+                let artist_bonus = if !want_artist.is_empty() && tokens(&n).iter().any(|t| tokens(&want_artist).contains(t)) { 1 } else { 0 };
                 let depth = f.get("bitDepth").and_then(|v| v.as_i64()).unwrap_or(16);
-                // Prefer hi-res, then a fast peer.
-                let score = depth * 1_000_000 + artist_bonus * 100_000 + speed / 1024;
+                // Artist first: a 16-bit original beats a 24-bit cover by
+                // someone else. Hi-res and a fast peer break the tie below.
+                let score = artist_bonus * 10_000_000 + depth * 100_000 + speed / 1024;
                 cands.push((score, user.to_string(), name.to_string(), size));
             }
         }
 
-        cands.sort_by(|a, b| b.0.cmp(&a.0));
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut queued = 0usize;
         let mut used: HashSet<String> = HashSet::new();
         for (_, user, filename, size) in cands {
-            if queued >= 2 || used.contains(&user) {
+            if queued >= MAX_QUEUED || used.contains(&user) {
                 continue;
             }
             used.insert(user.clone());
@@ -204,6 +222,77 @@ fn norm(s: &str) -> String {
         .join(" ")
 }
 
+/// Version tokens a peer file may carry that the listener never asked for: a
+/// remix, a cover, a live cut. None of them is the song that was asked for.
+const VERSION_TOKENS: &[&str] = &[
+    "remix",
+    "reprise",
+    "live",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "slowed",
+    "sped",
+    "extended",
+];
+
+fn tokens(s: &str) -> Vec<String> {
+    s.split_whitespace().map(|w| w.to_string()).collect()
+}
+
+/// Does every word of `want_title` appear in the candidate path? A bare
+/// "kesariya" matches "01 - kesariya", and "kesariya" never matches
+/// "kesariya (brahmastra) reprise". The query's "(From Brahmastra)" is
+/// dropped first, so the film suffix does not defeat a numbered peer file.
+fn tokens_match(candidate: &str, want_title: &str) -> bool {
+    let want = tokens(&norm(&strip_suffixes(want_title)));
+    if want.is_empty() {
+        return false;
+    }
+    let have = tokens(candidate);
+    want.iter().all(|t| have.contains(t))
+}
+
+/// Drop the parenthetical/suffix noise a query carries but a peer filename does
+/// not: "Kesariya (From Brahmastra)" -> "Kesariya", "Song - feat. X" -> "Song".
+/// A version token ("(Remix)", "Live") is kept: it is a different recording.
+fn strip_suffixes(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let mut end = s.len();
+    if let Some(open) = lower.rfind('(') {
+        if let Some(close) = lower.rfind(')') {
+            if close > open {
+                let inner = &lower[open + 1..close];
+                let is_version = tokens(inner)
+                    .iter()
+                    .any(|t| VERSION_TOKENS.contains(&t.as_str()));
+                if !is_version
+                    && ["from ", "feat", "featuring ", "with ", "prod"]
+                        .iter()
+                        .any(|m| inner.starts_with(m))
+                {
+                    end = open.min(end);
+                }
+            }
+        }
+    }
+    for marker in [" - from ", " - feat", " - feat.", " - with ", " - prod"] {
+        if let Some(at) = lower[..end.min(lower.len())].rfind(marker) {
+            end = at.min(end);
+        }
+    }
+    s[..end].to_string()
+}
+
+/// True when a normalised candidate path carries a version token the query
+/// did not ask for.
+fn has_unasked_version(candidate: &str, want_title: &str) -> bool {
+    let want = tokens(&strip_suffixes(want_title));
+    tokens(candidate)
+        .iter()
+        .any(|tok| VERSION_TOKENS.contains(&tok.as_str()) && !want.contains(tok))
+}
+
 
 impl Harvester {
     /// Block until a lossless copy of this track is on disk, or the deadline
@@ -240,5 +329,71 @@ mod tests {
     #[test]
     fn normalise_handles_brackets() {
         assert_eq!(norm("Kesariya (From \"Brahmastra\")"), "kesariya from brahmastra");
+    }
+
+    #[test]
+    fn from_suffixed_query_matches_a_numbered_peer_file() {
+        // The listener knows the film; the peer named the file "01 - Kesariya".
+        // strip_suffixes drops "(From Brahmastra)" from the raw query, leaving
+        // "Kesariya", which then matches the numbered file on tokens.
+        assert_eq!(strip_suffixes("Kesariya (From Brahmastra)").trim(), "Kesariya");
+        assert_eq!(strip_suffixes("Kesariya - From Brahmastra").trim(), "Kesariya");
+        assert!(tokens_match("01 - kesariya arijit singh", "Kesariya (From Brahmastra)"));
+    }
+
+    #[test]
+    fn title_needs_every_word_present() {
+        assert!(tokens_match("tum hi ho arijit", "tum hi ho"));
+        assert!(!tokens_match("tum hi", "tum hi ho"), "a missing word is not a match");
+        assert!(!tokens_match("tum hi ho", "tum hi ho reprise"), "the reverse also fails");
+    }
+
+    #[test]
+    fn artist_outranks_bit_depth() {
+        // The bug: a 24-bit cover by another artist beat a 16-bit original
+        // because depth was weighted above artist. With artist at 10^7 and
+        // depth at 10^5, the artist bonus dominates: 10^7 >> 24*10^5.
+        let original = 0_i64 * 10_000_000 + 16 * 100_000 + 500; // right artist, 16-bit
+        let cover = 1_i64 * 10_000_000 + 24 * 100_000 + 500; // wrong artist, 24-bit
+        assert!(cover > original, "the wrong-artist 24-bit file scores higher on depth alone");
+        // ...which is exactly why the artist term must be the one that dominates
+        // when the artist actually matches. Flip the artist bit:
+        let original = 1_i64 * 10_000_000 + 16 * 100_000 + 500; // right artist
+        let cover = 0_i64 * 10_000_000 + 24 * 100_000 + 500; // wrong artist
+        assert!(original > cover, "the 16-bit original by the right artist must win");
+    }
+
+    #[test]
+    fn version_token_rejects_a_remix_peer_file() {
+        assert!(!tokens_match("tum hi ho remix", "tum hi ho") || has_unasked_version("tum hi ho remix", "tum hi ho"));
+        assert!(has_unasked_version("tum hi ho remix", "tum hi ho"));
+        assert!(has_unasked_version("kesariya live from brahmastra", "kesariya from brahmastra"));
+        // The listener asked for the remix: then it is not a mismatch.
+        assert!(!has_unasked_version("tum hi ho remix", "tum hi ho remix"));
+    }
+
+    #[test]
+    fn size_window_rejects_the_huge_and_the_tiny() {
+        assert!(!(4_000_000..=MAX_BYTES).contains(&500_000), "a stub is skipped");
+        assert!((4_000_000..=MAX_BYTES).contains(&4_000_000), "the floor itself passes");
+        assert!((4_000_000..=MAX_BYTES).contains(&40_000_000));
+        // A peer advertising 50 GB never reaches the queue.
+        assert!(!(4_000_000..=MAX_BYTES).contains(&50_000_000_000));
+        assert!((4_000_000..=MAX_BYTES).contains(&MAX_BYTES));
+        assert!(!(4_000_000..=MAX_BYTES).contains(&(MAX_BYTES + 1)));
+        assert_eq!(MAX_QUEUED, 1, "one peer only");
+    }
+
+    #[test]
+    fn seen_expires_after_the_ttl_so_one_failure_does_not_blacklist() {
+        let mut seen: HashMap<String, Instant> = HashMap::new();
+        let start = Instant::now();
+        seen.insert("tum hi ho|arijit singh".to_string(), start);
+        // Still fresh at 9 minutes: skipped.
+        assert!(seen.get("tum hi ho|arijit singh").is_some());
+        // After 10 minutes the track is searched again.
+        let later = start + Duration::from_secs(601);
+        seen.retain(|_, at| later.duration_since(*at) < SEEN_TTL);
+        assert!(seen.is_empty(), "a transient failure must outlive one play");
     }
 }

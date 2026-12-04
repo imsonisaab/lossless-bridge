@@ -8,13 +8,32 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::RwLock;
 
 use crate::resolver::Resolved;
 
 const LOSSLESS_EXT: &[&str] = &["flac", "wav", "alac", "ape", "aiff"];
+
+/// Version tokens a peer file may carry that the listener never asked for. A
+/// candidate whose filename carries one of these for a query that did not is
+/// not the song that was asked for: it is a re-arrangement of it.
+const VERSION_TOKENS: &[&str] = &[
+    "remix",
+    "reprise",
+    "live",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "slowed",
+    "sped",
+    "extended",
+];
+
+/// A file whose mtime is this recent is still being written by a Soulseek
+/// transfer. Deleting it mid-write costs the download and leaves a torn file.
+const MID_WRITE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct LocalTrack {
@@ -169,19 +188,52 @@ impl Library {
     /// The listener asked for a sliding window: the track playing now and the
     /// one queued behind it, nothing else. Two files is ~60-80 MB, so the disk
     /// cost of "lossless always" is flat instead of a growing library.
+    ///
+    /// The keep/drop set is decided from a snapshot sorted by key, so the same
+    /// index state always yields the same deletions (no HashMap order), and
+    /// `keep[0]` is protected: it is the track playing right now.
     pub fn retain_only(&self, keep: &[String]) -> usize {
         if keep.is_empty() {
             return 0;
         }
-        let wanted: Vec<String> = keep.iter().map(|k| normalise(k)).filter(|k| !k.is_empty()).collect();
-        if wanted.is_empty() {
+        // A window title that normalises to empty ("", "!!!") is dropped, not
+        // treated as a wildcard: keeping it would blank the whole window.
+        let window: Vec<Vec<String>> = keep
+            .iter()
+            .map(|k| title_tokens(&normalise(k)))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if window.is_empty() {
             return 0;
         }
+        let now = SystemTime::now();
+        // keep[0] is the track playing right now. Never droppable, even if its
+        // filename normalises to something the rest of the window dislikes.
+        let current = window[0].clone();
 
         let doomed: Vec<(String, PathBuf, u64)> = {
             let idx = self.index.read();
-            idx.iter()
-                .filter(|(key, _)| !wanted.iter().any(|w| key.contains(w)))
+            // Snapshot + sort: the same index state must yield the same set of
+            // deletions, never whatever order the HashMap happens to iterate in.
+            let mut all: Vec<(&String, &LocalTrack)> = idx.iter().collect();
+            all.sort_by(|a, b| a.0.cmp(b.0));
+            all.into_iter()
+                .filter(|(_, track)| {
+                    let have = title_tokens(&track_stem(&track.path));
+                    // keep: this file is one of the window's tracks.
+                    if window.iter().any(|w| w == &have) {
+                        return false;
+                    }
+                    // Never delete the file matching the playing title.
+                    if !current.is_empty() && current == have {
+                        return false;
+                    }
+                    // Never delete a file still being written.
+                    if still_being_written(&track.path, now) {
+                        return false;
+                    }
+                    true
+                })
                 .map(|(k, t)| (k.clone(), t.path.clone(), t.size))
                 .collect()
         };
@@ -204,7 +256,7 @@ impl Library {
             // Remove the now-empty album folder too, so the tree stays tidy.
             tracing::info!(
                 "library: window kept {}, dropped {removed} file(s) ({} MB)",
-                wanted.len(),
+                window.len(),
                 freed / 1_048_576
             );
         }
@@ -227,28 +279,37 @@ impl Library {
             return None;
         }
 
-        let want_title = normalise(title);
+        // Normalise first (so "From Brahmastra" becomes "from brahmastra"),
+        // then strip the descriptor suffixes: after normalising, the grouping
+        // characters are gone, so strip on the pre-normalised string instead.
+        let want_title = strip_suffixes(title);
         let want_artist = normalise(artist);
+        if want_title.trim().is_empty() {
+            return None;
+        }
+        let want_title = normalise(&want_title);
         if want_title.is_empty() {
             return None;
         }
 
-        let mut best: Option<(f64, &String, &LocalTrack)> = None;
-        for (key, track) in idx.iter() {
-            // key is "title|artist" and the file name, both normalised
-            let score = if key.contains(&want_title) && key.contains(&want_artist) {
-                1.0
-            } else if key.contains(&want_title) {
-                0.6
-            } else {
-                continue;
-            };
-            if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
-                best = Some((score, key, track));
-            }
-        }
+        // Rank every candidate, then take the best: a plain HashMap scan lets
+        // iteration order decide a tie, which is how "(Reprise)" could beat the
+        // real title.
+        let mut scored: Vec<(u32, &String, &LocalTrack)> = idx
+            .iter()
+            .filter(|(_, track)| {
+                let stem = normalise(&track_stem(&track.path));
+                !has_unasked_version(&stem, &want_title)
+            })
+            .filter_map(|(key, track)| {
+                score(track, &want_title, &want_artist).map(|s| (s, key, track))
+            })
+            .collect();
+        // Highest score first; ties broken by the index key, so the winner is
+        // a function of the data and never of HashMap iteration order.
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
 
-        best.map(|(_, _, t)| {
+        scored.into_iter().next().map(|(_, _, t)| {
             let res = Resolved::new(
                 format!("file://{}", t.path.display()),
                 "Local · FLAC lossless",
@@ -327,13 +388,250 @@ fn normalise(s: &str) -> String {
         .join(" ")
 }
 
+fn tokens(s: &str) -> Vec<String> {
+    s.split_whitespace().map(|w| w.to_string()).collect()
+}
+
+/// True when `candidate` (a normalised filename or "title|artist" index key)
+/// carries a version token that `want_title` did not ask for.
+fn has_unasked_version(candidate: &str, want_title: &str) -> bool {
+    let want = title_tokens(want_title);
+    tokens(candidate)
+        .iter()
+        .any(|tok| VERSION_TOKENS.contains(&tok.as_str()) && !want.contains(tok))
+}
+
+/// Drop the parenthetical/dash suffix noise a track name carries but a query
+/// does not: "(From Brahmastra)", "feat. X", " - Remastered 2011". A version
+/// token ("(Remix)", "Live") is *not* noise: it is a different recording, so
+/// it is kept and the version-token filter can reject it.
+fn strip_suffixes(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let mut end = s.len();
+    // "(From ...)" / "(feat. ...)" / "(with ...)": drop the whole group.
+    if let Some(open) = lower.rfind('(') {
+        if let Some(close) = lower.rfind(')') {
+            if close > open {
+                let inner = &lower[open + 1..close];
+                let is_version = tokens(inner)
+                    .iter()
+                    .any(|t| VERSION_TOKENS.contains(&t.as_str()));
+                if !is_version
+                    && ["from ", "feat", "featuring ", "with ", "prod"]
+                        .iter()
+                        .any(|m| inner.starts_with(m))
+                {
+                    end = open.min(end);
+                }
+            }
+        }
+    }
+    // " - From ..." / " - feat. ..." and friends: cut at the separator. Same
+    // rule: a dash group carrying a version token is kept.
+    for marker in [" - from ", " - feat", " - feat.", " - with ", " - prod"] {
+        if let Some(at) = lower[..end.min(lower.len())].rfind(marker) {
+            end = at.min(end);
+        }
+    }
+    s[..end].to_string()
+}
+
+/// The title's words, with the suffix noise and any leading album numbering
+/// removed: "01 - Kesariya (From Brahmastra)" -> ["kesariya"]. Case-folded,
+/// because callers hand it a raw filename as often as a normalised one.
+fn title_tokens(have: &str) -> Vec<String> {
+    let stripped = strip_suffixes(have);
+    // Leading album numbering: "01 - Kesariya", "12. Kesariya", "07_Track".
+    let trimmed = stripped.trim_start_matches(|c: char| c.is_ascii_digit() || " -_.".contains(c));
+    tokens(&normalise(trimmed))
+}
+
+/// True when every word of the wanted title is present in the candidate.
+/// "kesariya" matches "01 - kesariya" and "kesariya arijit singh", so a query
+/// that carries "(From Brahmastra)" still finds the peer's numbered file.
+fn token_overlap(candidate: &str, want: &[String]) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let have = tokens(candidate);
+    want.iter().all(|t| have.contains(t))
+}
+
+/// Score a candidate against the query. Higher is better; `None` means no
+/// match. Exact normalised-title equality beats a substring, so "Tum Hi Ho"
+/// always outranks "Tum Hi Ho (Reprise)".
+fn score(track: &LocalTrack, want_title: &str, want_artist: &str) -> Option<u32> {
+    let want = title_tokens(want_title);
+    // Score the file's own stem, not the index key (which also carries the
+    // album folder), so "Kesariya" is judged on the file name alone.
+    let have = title_tokens(&track_stem(&track.path));
+
+    // Every word of the query must appear in the file name: token overlap, not
+    // one contiguous substring, so "Kesariya (From Brahmastra)" still finds a
+    // peer file called "01 - Kesariya.flac".
+    if !token_overlap(&have.join(" "), &want) {
+        return None;
+    }
+
+    // Exact normalised-title equality is the strongest signal: it outranks any
+    // file whose title merely contains those words among others ("Reprise").
+    let title_score = if have == want {
+        100_000
+    } else {
+        50_000 // extra tokens: album numbering, "feat. X", parentheticals
+    };
+
+    // The artist is a bonus, never a veto: some peers ship no artist in the
+    // name, and a disk hit is still better than any network tier.
+    let artist_score = if want_artist.is_empty() {
+        0
+    } else if title_tokens(want_artist).iter().all(|t| have.contains(t)) {
+        10_000
+    } else {
+        0
+    };
+
+    Some(title_score + artist_score)
+}
+
+fn track_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// True when a file is still being written (a `.part` sibling or an mtime
+/// inside the last [`MID_WRITE`]).
+fn still_being_written(path: &Path, now: SystemTime) -> bool {
+    let stem = track_stem(path);
+    if stem.is_empty() {
+        return false;
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    if parent.join(format!("{stem}.part")).exists() {
+        return true;
+    }
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| now.duration_since(t).map(|d| d < MID_WRITE).unwrap_or(true))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::time::SystemTime;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lbt-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A file at least 1 MB (the index floor), aged by `age_secs` so the
+    /// "still being written" guard does not protect it. `age_secs == 0`
+    /// leaves the mtime at "now", i.e. mid-write.
+    fn write_flac(dir: &Path, name: &str, age_secs: u64) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![0u8; 1_100_000]).unwrap();
+        if age_secs > 0 {
+            let times = std::fs::FileTimes::new()
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(age_secs));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+        path
+    }
 
     #[test]
     fn normalise_strips_punctuation() {
         assert_eq!(normalise("Kesariya (From “Brahmastra”)"), "kesariya from brahmastra");
+    }
+
+    #[test]
+    fn retain_only_keeps_current_and_next_and_deletes_the_rest() {
+        let dir = tmp_dir("retain");
+        // The reprise must not survive a window that names only the original:
+        // title_tokens would trim "reprise" as a suffix and keep it otherwise.
+        write_flac(&dir, "Tum Hi Ho (Reprise).flac", 3600);
+        write_flac(&dir, "Agar Tum Saath Ho.flac", 3600);
+        write_flac(&dir, "Tum Hi Ho.flac", 3600);
+        write_flac(&dir, "Kesariya.flac", 3600);
+
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        let removed = lib.retain_only(&["Tum Hi Ho".to_string(), "Agar Tum Saath Ho".to_string()]);
+        assert_eq!(removed, 2, "only the out-of-window files go");
+        assert!(dir.join("Tum Hi Ho.flac").exists(), "current survives");
+        assert!(dir.join("Agar Tum Saath Ho.flac").exists(), "next survives");
+        assert!(!dir.join("Tum Hi Ho (Reprise).flac").exists(), "reprise is not the query");
+        assert!(!dir.join("Kesariya.flac").exists(), "older track goes");
+        // A second pass with only the current track drops the ex-next one.
+        assert_eq!(lib.retain_only(&["Tum Hi Ho".to_string()]), 1);
+        assert!(dir.join("Tum Hi Ho.flac").exists(), "current still survives");
+    }
+
+    #[test]
+    fn retain_only_never_deletes_a_file_that_is_still_being_written() {
+        let dir = tmp_dir("midwrite");
+        // mtime == now: a download is landing on this file right now.
+        write_flac(&dir, "Still Downloading.flac", 0);
+        write_flac(&dir, "Old Track.flac", 3600);
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        let removed = lib.retain_only(&["Something Else".to_string()]);
+        assert_eq!(removed, 1, "only the finished file is droppable");
+        assert!(dir.join("Still Downloading.flac").exists(), "mid-write file is untouchable");
+        assert!(!dir.join("Old Track.flac").exists());
+    }
+
+    #[test]
+    fn lookup_prefers_exact_title_over_substring_deterministically() {
+        let dir = tmp_dir("exact");
+        write_flac(&dir, "Tum Hi Ho.flac", 3600);
+        write_flac(&dir, "Tum Hi Ho (Reprise).flac", 3600);
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for _ in 0..25 {
+            let (_, track) = lib.lookup("Tum Hi Ho", "Arijit Singh").expect("a match");
+            assert!(track.path.ends_with("Tum Hi Ho.flac"), "substring/running-file won: {:?}", track.path);
+            seen.insert(track.path);
+        }
+        assert_eq!(seen.len(), 1, "the pick must not depend on HashMap order");
+    }
+
+    #[test]
+    fn lookup_rejects_a_version_token_the_query_did_not_ask_for() {
+        let dir = tmp_dir("remix");
+        write_flac(&dir, "Tum Hi Ho (Remix).flac", 3600);
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        assert!(lib.lookup("Tum Hi Ho", "Arijit Singh").is_none(), "a remix is not the song");
+    }
+
+    #[test]
+    fn lookup_matches_a_numbered_file_for_a_from_suffixed_title() {
+        let dir = tmp_dir("from");
+        write_flac(&dir, "01 - Kesariya.flac", 3600);
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        let (_, track) = lib
+            .lookup("Kesariya (From Brahmastra)", "Arijit Singh")
+            .expect("token overlap, not one contiguous substring");
+        assert!(track.path.ends_with("01 - Kesariya.flac"));
     }
 
     #[test]

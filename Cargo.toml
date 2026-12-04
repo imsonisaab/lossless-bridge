@@ -27,7 +27,7 @@ bytes = "1"
 futures = "0.3"
 parking_lot = "0.12"
 urlencoding = "2"
-rodio = { version = "0.21", features = ["flac", "mp4", "mp3", "wav"] }
+rodio = { version = "0.21", features = ["flac", "wav"] }
 
 [profile.release]
 opt-level = 3

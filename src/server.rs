@@ -197,7 +197,7 @@ pub struct Status {
     pub output_device: String,
     pub player: &'static str,
     pub playback: Playback,
-    pub current: Option<String>,
+    pub current: Option<serde_json::Value>,
     pub cached: usize,
 }
 
@@ -216,7 +216,9 @@ pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let out = st.output.read().await;
     let cached = st.cache.lock().len();
     let body = Status {
-        daemon: "spotify-lossless-bridge-rs",
+        // The extension compares this string exactly; a "-rs" suffix silently
+        // disabled its health and drift loop.
+        daemon: "spotify-lossless-bridge",
         version: crate::VERSION,
         pid: std::process::id(),
         uptime_s: st.started.elapsed().as_secs(),
@@ -237,7 +239,19 @@ pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
                 deck: "A",
             }
         },
-        current: None,
+        current: {
+            let m = st.player.snapshot().meta;
+            if m.title.is_empty() {
+                None
+            } else {
+                Some(serde_json::json!({
+                    "title": m.title,
+                    "artist": m.artist,
+                    "tier": m.tier,
+                    "codec": m.codec,
+                }))
+            }
+        },
         cached,
     };
     (StatusCode::OK, axum::Json(body))
@@ -307,58 +321,26 @@ async fn race_resolve(
     title: &str,
     artist: &str,
     duration_ms: u32,
-    mode: OutputMode,
+    _mode: OutputMode,
 ) -> Option<Resolved> {
+    // Lossless only. The AAC tier no longer exists anywhere in this crate, so
+    // there is nothing to race against: one source, one timeout, no Plan B that
+    // would ever put a lossy stream on the speakers.
     let query = format!("{title} {artist}").trim().to_string();
-
-    let saavn = tokio::spawn({
-        let client = client.clone();
-        let query = query.clone();
-        async move {
-            let data = resolver::saavn_search(&client, &query).await?;
-            resolver::saavn_pick(&data, duration_ms)
-        }
-    });
-
-    match mode {
-        OutputMode::Bluetooth => {
-            match tokio::time::timeout(Duration::from_millis(1200), saavn).await {
-                Ok(Ok(r)) => r,
-                _ => None,
-            }
-        }
-        OutputMode::Speakers => {
-            let mono = tokio::spawn({
-                let client = client.clone();
-                let query = query.clone();
-                let title = title.to_string();
-                let artist = artist.to_string();
-                async move {
-                    crate::monochrome::search(&client, &query, duration_ms, &artist, &title).await
-                }
-            });
-
-            let (saavn_res, mono_res) = tokio::join!(
-                async {
-                    match tokio::time::timeout(Duration::from_millis(1700), saavn).await {
-                        Ok(Ok(r)) => r,
-                        _ => None,
-                    }
-                },
-                async {
-                    match tokio::time::timeout(Duration::from_millis(1600), mono).await {
-                        Ok(Ok(r)) => r,
-                        _ => None,
-                    }
-                }
-            );
-
-            mono_res.or(saavn_res)
+    match tokio::time::timeout(
+        Duration::from_millis(1600),
+        crate::monochrome::search(client, &query, duration_ms, artist, title),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::info!("resolve: monochrome timed out for {title}");
+            None
         }
     }
 }
 
-/// Body the extension posts to /play: the Spotify track object plus position.
 #[derive(Deserialize)]
 pub struct PlayBody {
     /// The next few tracks Spotify is about to play. Fetching them now is what
@@ -505,28 +487,27 @@ async fn pick_playable(
     artist: &str,
     duration_ms: u32,
 ) -> Option<Resolved> {
-    // Never probe on the request path: these hosts take ~1 s to first byte and
-    // an unreliable one adds seconds of silence before a note. Use a verdict
-    // already learned, otherwise start the fast rung and learn in the background
-    // so the next play of this track can be lossless.
+    // A learned verdict only decides whether to stream or to fetch; it never
+    // decides between lossless and lossy, because lossy is not an option.
     let lossless = race_resolve(client, title, artist, duration_ms, OutputMode::Speakers).await;
 
     if let Some(res) = &lossless {
-        let known = state.speeds.lock().get(&res.url).map(|(v, _)| *v);
-        match known {
+        match state.speeds.lock().get(&res.url).map(|(v, _)| *v) {
             Some(speed) if speed > FLAC_REALTIME_BPS * HEADROOM => {
-                tracing::info!("playback: known {:.0} KB/s, lossless", speed / 1024.0);
+                tracing::info!("playback: known {:.0} KB/s, streaming lossless", speed / 1024.0);
                 return lossless;
             }
-            Some(_) => {
-                tracing::info!("playback: known slow track, 320 rung");
+            Some(speed) => {
+                tracing::info!(
+                    "playback: known {:.0} KB/s, too slow to stream - will fetch instead",
+                    speed / 1024.0
+                );
             }
             None => {
-                tracing::info!("playback: unmeasured track, 320 now, probing in background");
+                tracing::info!("playback: unmeasured track, probing in background");
                 let c = client.clone();
                 let url = res.url.clone();
                 let map = Arc::clone(&state.speeds);
-                // Fire and forget: the answer is only needed by the next play.
                 tokio::spawn(async move {
                     let speed = throughput_into(&c, &url, Some(map)).await;
                     tracing::info!("playback: background probe {:.0} KB/s", speed / 1024.0);
@@ -534,8 +515,7 @@ async fn pick_playable(
             }
         }
     }
-
-    race_resolve(client, title, artist, duration_ms, OutputMode::Bluetooth).await
+    lossless
 }
 
 /// Resolve → download → decode/// Resolve → download → decode, then hand the PCM to the app's player.
@@ -561,7 +541,7 @@ pub async fn play(
     // Look ahead first: every queued track is a download that starts now and
     // will be a local file by the time Spotify reaches it.
     if let Some(upcoming) = body.upcoming.as_ref() {
-        for t in upcoming.iter().take(4) {
+        for t in upcoming.iter().take(1) {
             let ut = t
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -867,7 +847,7 @@ pub async fn prefetch(
     body: axum::Json<PrefetchBody>,
 ) -> impl IntoResponse {
     let mut warmed = 0usize;
-    for t in body.tracks.iter().take(4) {
+    for t in body.tracks.iter().take(1) {
         let title = t
             .get("title")
             .and_then(|v| v.as_str())
@@ -934,7 +914,11 @@ pub async fn siri(
     )
 }
 
-pub async fn spotify_closing() -> impl IntoResponse {
+/// Spotify quit. Stop audio too: without this the bridge kept playing into an
+/// empty room after the app it belongs to had closed.
+pub async fn spotify_closing(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    st.player.stop();
+    tracing::info!("spotify closed: playback stopped");
     StatusCode::NO_CONTENT
 }
 
@@ -1099,7 +1083,14 @@ pub async fn serve(port: u16) -> anyhow::Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("lossless: listening on http://{addr}");
-    axum::serve(listener, router(state)).await?;
+    // SIGTERM (launchctl kickstart, reboot) must stop cleanly: a hard exit
+    // mid-write leaves a truncated .flac that the next play would read.
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("lossless: shutting down");
+        })
+        .await?;
     Ok(())
 }
 

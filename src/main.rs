@@ -10,6 +10,25 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
+    // One daemon per machine: two instances would run two rolling-window
+    // reapers over the same downloads folder and delete each other's tracks.
+    let lock_path = std::env::temp_dir().join("lossless-core.lock");
+    let lock_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!("cannot open lock file: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = lock_file.try_lock() {
+        tracing::error!("another lossless-core is already running ({})", lock_path.display());
+        std::process::exit(1);
+    }
+
     let port: u16 = std::env::var("LOSSLESS_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
