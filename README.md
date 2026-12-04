@@ -77,3 +77,31 @@ output mode so both branches can be verified with no headset attached.
   resolvers race and why `/probe` only pulls the first 256 KB.
 - Playback crossfade is not implemented yet; `daemon.py` crossfaded between two
   VLC decks. Tracks start cleanly, they do not overlap.
+
+## Why speakers still fall back to 320 (verified 2026-12-04)
+
+The device rule says speakers get lossless, but deliverability overrides it. A
+24-bit / 44.1 kHz stereo FLAC needs **259 KB/s** to stay real-time. Measured
+throughput on the only live lossless source:
+
+| Source | Measured | Verdict |
+|---|---|---|
+| Monochrome `tracks.monochrome.st` | **160-180 KB/s** | below real-time for 24-bit |
+| `hifi-api-w9y8.onrender.com` | 503 "All accounts are inactive" | dead |
+| `hifi-api-bffw.onrender.com` | 429 "Upstream API error" | dead |
+| `api.monochrome.tf` | connection refused | dead |
+| Tidal direct (`auth.tidal.com`) | 400 "Client with token … not found" | leaked creds revoked |
+
+So a lossless rung from these hosts cannot be played without stuttering mid-song.
+`pick_playable` measures the host first and returns the 320 kbps rung instead,
+which is why `/status` reports AAC even on speakers. That is the correct
+behaviour, not a bug: a 4-minute download for a 4-minute track is not playback.
+
+To make speakers lossless, one of these is needed:
+
+1. a lossless host that serves faster than real-time (a paid Tidal/Qobuz account
+   wired in), or
+2. a **pre-buffer** mode that downloads the full file before starting (start
+   delay equal to the download time), or
+3. a 16-bit/44.1 kHz tier (~176 KB/s), which is marginal at the measured 180 KB/s
+   and would still underrun on a slow hour.
