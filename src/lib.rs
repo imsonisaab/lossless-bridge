@@ -6,6 +6,7 @@
 //! 143-237 ms audio-device probe that the old `do_status()` ran on every 600 ms
 //! poll. Output mode is detected off the request path; decryption is in-process.
 
+pub mod harvester;
 pub mod library;
 pub mod monochrome;
 pub mod player;

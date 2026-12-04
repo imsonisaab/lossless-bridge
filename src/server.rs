@@ -92,6 +92,8 @@ pub struct AppState {
     /// Lossless files already on disk (fed by Soulseek). Checked first: a local
     /// file has no bitrate to outrun.
     pub library: Arc<crate::library::Library>,
+    /// Queues a Soulseek download for anything that had to be streamed.
+    pub harvester: Arc<crate::harvester::Harvester>,
     pub started: Instant,
 }
 
@@ -103,6 +105,7 @@ impl AppState {
             output: RwLock::new(OutputState::default()),
             cache: Mutex::new(LruCache::new(RESOLVE_CACHE_MAX.try_into().unwrap())),
             player: crate::player::Player::new(),
+            harvester: crate::harvester::Harvester::new(),
             library: crate::library::Library::new(vec![std::path::PathBuf::from(
                 std::env::var("LOSSLESS_LIBRARY").unwrap_or_else(|_| {
                     format!("{}/.local/slskd/downloads", std::env::var("HOME").unwrap_or_default())
@@ -602,6 +605,10 @@ pub async fn play(
     // Spool the body while the decoder reads it, so playback starts on a buffer
     // rather than on a finished download: a 9.8 MB AAC used to cost ~9 s of
     // silence before the first sample.
+    // Anything that streams is a candidate for the local library: the next play
+    // of this track can come off disk instead.
+    st.harvester.harvest(title.clone(), artist.clone());
+
     let (source, progress, tmp) = crate::stream::spool(st.client.clone(), res.url.clone(), 256 << 20);
     if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(3000)) {
         let p = progress.0.lock().unwrap();

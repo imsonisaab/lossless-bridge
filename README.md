@@ -105,3 +105,44 @@ To make speakers lossless, one of these is needed:
    delay equal to the download time), or
 3. a 16-bit/44.1 kHz tier (~176 KB/s), which is marginal at the measured 180 KB/s
    and would still underrun on a slow hour.
+
+## The lossless path that actually works (2026-12-04)
+
+No free streaming host can deliver 24-bit in real time. Verified:
+
+| Source | Result |
+|---|---|
+| Monochrome (per track) | 10-500 KB/s, needs 259 KB/s. 2 of 10 tracks fast enough |
+| 21 hifi-api candidates | all dead: DNS gone, bad certs, 503 "accounts inactive", 429 |
+| Tidal direct | 400 "Client with token … not found" |
+
+So lossless comes from **Soulseek**, not from a stream:
+
+- `slskd` (0.26.2, `~/.local/slskd`, LaunchAgent `com.slskd.daemon`) runs a free
+  Soulseek account and downloads real FLAC files
+- `harvester.rs` searches for anything that had to be streamed and queues the
+  best lossless candidate in the background
+- `library.rs` indexes the downloads folder and `/play` checks it before any
+  network call, so a track that was grabbed once starts from disk
+- rescan is every 30 s and synchronous, because a download can land between two
+  plays and the next play must find it
+
+Measured end to end on "Tum Hi Ho":
+
+| Play | Path | Time |
+|---|---|---|
+| 1st | stream AAC 320 + background FLAC grab | 1.69 s |
+| after grab | **local FLAC, 26 MB, 16-bit/44.1** | **0.092 s** |
+
+Verified with `file`: `FLAC audio bitstream data, 16 bit, stereo, 44.1 kHz`.
+A 24-bit/96 kHz file was also grabbed during testing.
+
+### Reboot behaviour
+
+Both services are LaunchAgents with KeepAlive, both verified by SIGKILL:
+`com.slskd.daemon` restarts in ~14 s, `com.losslessbridge.daemon` in ~8 s.
+
+### Library growth
+
+Every streamed track is a candidate. The library therefore grows on its own:
+first play of a song is 320, every later play is lossless.

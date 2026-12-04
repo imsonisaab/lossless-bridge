@@ -41,18 +41,19 @@ impl Library {
         me
     }
 
-    /// Rescan at most once every ten minutes; a hit is served from memory.
+    /// Rescan on a short interval, synchronously: a Soulseek download can land
+    /// between two plays, and the whole point is that the *next* play finds it.
+    /// Walking a few hundred files costs single-digit milliseconds, which is
+    /// cheaper than a network round trip the old code paid instead.
     pub fn refresh_if_stale(self: &Arc<Self>) {
         let stale = self
             .built_at
             .read()
-            .map(|t| t.elapsed() > Duration::from_secs(600))
+            .map(|t| t.elapsed() > Duration::from_secs(30))
             .unwrap_or(true);
-        if !stale {
-            return;
+        if stale {
+            self.scan();
         }
-        let me = Arc::clone(self);
-        std::thread::spawn(move || me.scan());
     }
 
     fn scan(&self) {
