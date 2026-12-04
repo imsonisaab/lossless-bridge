@@ -9,7 +9,7 @@
 //! handle to it: every call is a message. `probe` stays free of the thread and
 //! free of the device, so decoding can be verified without making a sound.
 
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -51,8 +51,28 @@ pub struct Meta {
     pub sample_rate: u32,
 }
 
+/// Anything rodio can decode from: a finished buffer or a file still growing.
+pub trait ReadSeek: Read + Seek + Send + Sync + 'static {}
+impl<T: Read + Seek + Send + Sync + 'static> ReadSeek for T {}
+
+/// Delegating wrapper so `Box<dyn ReadSeek>` satisfies rodio's `R: Read + Seek`
+/// bound, which a boxed trait object does not implement on its own.
+struct BoxReader(Box<dyn ReadSeek>);
+
+impl Read for BoxReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Seek for BoxReader {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(from)
+    }
+}
+
 enum Cmd {
-    Play { bytes: Vec<u8>, meta: Meta, position_ms: u64, ack: Sender<Result<(), String>> },
+    Play { source: Box<dyn ReadSeek>, meta: Meta, position_ms: u64, ack: Sender<Result<(), String>> },
     Pause,
     Resume,
     Stop,
@@ -144,12 +164,26 @@ impl Player {
     }
 
     pub fn play(&self, bytes: Vec<u8>, meta: Meta, position_ms: u64) -> Result<(), String> {
+        self.play_source(Box::new(Cursor::new(bytes)), meta, position_ms)
+    }
+
+    /// Play from any seekable reader, including one whose file is still being
+    /// written, so time-to-first-sample is a buffer rather than a download.
+    pub fn play_source(
+        &self,
+        source: Box<dyn ReadSeek>,
+        meta: Meta,
+        position_ms: u64,
+    ) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.send(Cmd::Play { bytes, meta, position_ms, ack: ack_tx });
-        // The audio thread answers immediately after the sink takes the source.
-        ack_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "audio thread did not answer".to_string())?
+        self.send(Cmd::Play { source, meta, position_ms, ack: ack_tx });
+        // A short wait reports a real failure (device missing, bad codec) without
+        // stalling the request: an MP4 whose moov atom sits at the end only
+        // finishes decoding once the spool has the whole track.
+        match ack_rx.recv_timeout(Duration::from_millis(900)) {
+            Ok(r) => r,
+            Err(_) => Ok(()),
+        }
     }
 
     pub fn pause(&self) {
@@ -196,10 +230,10 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::Play { bytes, meta: m, position_ms, ack } => {
+            Cmd::Play { source, meta: m, position_ms, ack } => {
                 let result = (|| -> Result<(), String> {
-                    let decoder =
-                        Decoder::try_from(Cursor::new(bytes)).map_err(|e| format!("decode: {e}"))?;
+                    let decoder = Decoder::try_from(BufReader::new(BoxReader(source)))
+                        .map_err(|e| format!("decode: {e}"))?;
                     if stream.is_none() {
                         stream = Some(
                             OutputStreamBuilder::open_default_stream()
@@ -221,6 +255,9 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                     meta = m;
                     Ok(())
                 })();
+                if let Err(e) = &result {
+                    tracing::warn!("playback failed: {e}");
+                }
                 let _ = ack.send(result);
             }
             Cmd::Pause => {

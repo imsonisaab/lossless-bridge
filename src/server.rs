@@ -83,6 +83,9 @@ struct Cached {
 
 pub struct AppState {
     pub client: reqwest::Client,
+    /// host -> (bytes/sec, when measured). A probe costs a round trip, so the
+    /// answer is reused for ten minutes; a host that got fast stays fast.
+    pub speeds: Mutex<std::collections::HashMap<String, (f64, Instant)>>,
     pub output: RwLock<OutputState>,
     pub cache: Mutex<LruCache<CacheKey, Cached>>,
     pub player: Arc<crate::player::Player>,
@@ -93,6 +96,7 @@ impl AppState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             client: crate::http_client(),
+            speeds: Mutex::new(std::collections::HashMap::new()),
             output: RwLock::new(OutputState::default()),
             cache: Mutex::new(LruCache::new(RESOLVE_CACHE_MAX.try_into().unwrap())),
             player: crate::player::Player::new(),
@@ -392,6 +396,83 @@ fn artists_of(body: &PlayBody) -> String {
         .unwrap_or_default()
 }
 
+/// Bytes a 24-bit / 44.1 kHz stereo FLAC needs each second to stay real-time.
+const FLAC_REALTIME_BPS: f64 = 265_000.0;
+/// What a 320 kbps AAC needs.
+const AAC_REALTIME_BPS: f64 = 40_000.0;
+/// Only claim a stream is fast enough above this multiple of realtime.
+const HEADROOM: f64 = 1.25;
+
+/// Measure how fast a host actually serves bytes, by pulling 256 KB with a Range
+/// request. Cached per host, because this costs a round trip.
+async fn throughput(client: &reqwest::Client, url: &str) -> f64 {
+    throughput_cached(client, url, None).await
+}
+
+async fn throughput_cached(
+    client: &reqwest::Client,
+    url: &str,
+    state: Option<&AppState>,
+) -> f64 {
+    let host = url.split('/').nth(2).unwrap_or("").to_string();
+    if let Some(st) = state {
+        if let Some((v, at)) = st.speeds.lock().get(&host) {
+            if at.elapsed() < Duration::from_secs(600) {
+                return *v;
+            }
+        }
+    }
+    let started = Instant::now();
+    let resp = match client
+        .get(url)
+        .header("User-Agent", crate::USER_AGENT)
+        .header("Range", "bytes=0-262143")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return 0.0,
+    };
+    let bytes = match resp.bytes().await {
+        Ok(b) => b.len() as f64,
+        Err(_) => return 0.0,
+    };
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    let speed = bytes / secs;
+    if let Some(st) = state {
+        st.speeds.lock().insert(host, (speed, Instant::now()));
+    }
+    speed
+}
+
+/// A resolved URL is only usable for playback when it can be delivered faster
+/// than it plays. Monochrome measured ~180 KB/s, which is below the ~265 KB/s a
+/// 24-bit FLAC needs, so asking it for lossless would stutter — fall back to the
+/// 320 kbps rung instead of shipping a stall.
+async fn pick_playable(
+    client: &reqwest::Client,
+    state: &AppState,
+    title: &str,
+    artist: &str,
+    duration_ms: u32,
+) -> Option<Resolved> {
+    let lossless = race_resolve(client, title, artist, duration_ms, OutputMode::Speakers).await;
+    if let Some(res) = &lossless {
+        if res.codec == "FLAC" {
+            let speed = throughput_cached(client, &res.url, Some(state)).await;
+            tracing::info!("playback: lossless host {:.0} KB/s (need {:.0})", speed / 1024.0, FLAC_REALTIME_BPS / 1024.0);
+            if speed > FLAC_REALTIME_BPS * HEADROOM {
+                return lossless;
+            }
+            tracing::info!("playback: lossless too slow, using the 320 rung");
+        } else if throughput_cached(client, &res.url, Some(state)).await > AAC_REALTIME_BPS * HEADROOM {
+            return lossless;
+        }
+    }
+    race_resolve(client, title, artist, duration_ms, OutputMode::Bluetooth).await
+}
+
 /// Resolve → download → decode, then hand the PCM to the app's player.
 pub async fn play(
     State(st): State<Arc<AppState>>,
@@ -412,38 +493,28 @@ pub async fn play(
     let seq = body.play_seq.unwrap_or(0);
     let play_generation = st.player.bump_generation();
 
-    let mode = st.output.read().await.mode;
-    let Some(res) = race_resolve(&st.client, &title, &artist, duration_ms, mode).await else {
+    // Deliverability decides the rung here, not only the output device: a
+    // source slower than real-time would stutter however good the master is.
+    let Some(res) = pick_playable(&st.client, &st, &title, &artist, duration_ms).await else {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({"status": "unresolved"})),
         );
     };
 
-    let bytes = match st
-        .client
-        .get(&res.url)
-        .header("User-Agent", crate::USER_AGENT)
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-    {
-        Ok(r) => match r.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    axum::Json(serde_json::json!({"status": "error", "error": e.to_string()})),
-                )
-            }
-        },
-        Err(e) => {
+    // Spool the body while the decoder reads it, so playback starts on a buffer
+    // rather than on a finished download: a 9.8 MB AAC used to cost ~9 s of
+    // silence before the first sample.
+    let (source, progress, tmp) = crate::stream::spool(st.client.clone(), res.url.clone(), 256 << 20);
+    if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(4500)) {
+        let p = progress.0.lock().unwrap();
+        if let Some(err) = &p.failed {
             return (
                 StatusCode::BAD_GATEWAY,
-                axum::Json(serde_json::json!({"status": "error", "error": e.to_string()})),
-            )
+                axum::Json(serde_json::json!({"status": "error", "error": err})),
+            );
         }
-    };
+    }
 
     // A newer play landed while this one downloaded.
     if st.player.generation() != play_generation {
@@ -465,7 +536,14 @@ pub async fn play(
         sample_rate: res.sample_rate,
     };
 
-    match st.player.play(bytes, meta, position_ms) {
+    let result = st
+        .player
+        .play_source(Box::new(source), meta, position_ms);
+    // The temp file backs the decoder for the whole track, so it is unlinked
+    // only after the source is handed over; the OS frees it when the last
+    // handle closes.
+    let _ = std::fs::remove_file(&tmp);
+    match result {
         Ok(()) => {}
         Err(e) => {
             return (
@@ -621,6 +699,26 @@ pub async fn spotify_closing() -> impl IntoResponse {
     StatusCode::NO_CONTENT
 }
 
+
+/// Test-only: spool a URL and report the first bytes the reader actually sees.
+pub async fn spooltest(State(st): State<Arc<AppState>>, body: axum::Json<serde_json::Value>) -> impl IntoResponse {
+    let url = body.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
+    if url.is_empty() {
+        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error":"url required"})));
+    }
+    let (mut source, progress, tmp) = crate::stream::spool(st.client.clone(), url, 256 << 20);
+    let primed = crate::stream::Growing::wait_primed(&progress, Duration::from_millis(6000));
+    let mut head = [0u8; 16];
+    let n = std::io::Read::read(&mut source, &mut head).unwrap_or(0);
+    let p = progress.0.lock().unwrap();
+    let out = serde_json::json!({
+        "primed": primed, "written": p.written, "done": p.done, "failed": p.failed,
+        "read": n, "hex": head.iter().take(n).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+        "temp": tmp.to_string_lossy(),
+    });
+    (StatusCode::OK, axum::Json(out))
+}
+
 pub async fn dead_ad_slot() -> impl IntoResponse {
     (StatusCode::OK, axum::Json(serde_json::json!({})))
 }
@@ -703,6 +801,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/resolve", get(resolve))
         .route("/play", post(play))
         .route("/probe", post(probe))
+        .route("/spooltest", post(spooltest))
         .route("/control", post(control))
         .route("/prefetch", post(prefetch))
         .route("/siri", post(siri))

@@ -10,6 +10,7 @@ pub mod monochrome;
 pub mod player;
 pub mod resolver;
 pub mod server;
+pub mod stream;
 
 use once_cell::sync::Lazy;
 
