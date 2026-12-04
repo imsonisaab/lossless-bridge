@@ -582,9 +582,9 @@ pub async fn play(
             }
         }
     }
-    // Scan before dropping: the window can only remove files the index knows
-    // about, and on a cold start the index was still empty.
-    st.library.refresh_if_stale();
+    // Force a rescan before dropping: with the 30 s TTL a file added since the
+    // last scan is invisible to the window and simply survives forever.
+    st.library.refresh_now();
     st.library.retain_only(&window);
 
     // A file on disk beats every network path: lossless, and no wait at all.
