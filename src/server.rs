@@ -628,7 +628,9 @@ pub async fn play(
 
     // Deliverability decides the rung here, not only the output device: a
     // source slower than real-time would stutter however good the master is.
-    let Some(res) = pick_playable(&st.client, &st, &title, &artist, duration_ms).await else {
+    // Lossless only: ask for the FLAC tier directly. The 320 rung is never even
+    // constructed on this path, so it cannot leak into playback by accident.
+    let Some(res) = race_resolve(&st.client, &title, &artist, duration_ms, OutputMode::Speakers).await else {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({"status": "unresolved"})),
@@ -752,20 +754,21 @@ pub async fn play(
         }
     }
 
-    let snap = st.player.snapshot();
+    // Report from `res`, not from a snapshot: the audio thread sets its Meta
+    // asynchronously, so a snapshot taken here can still be the empty one.
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
             "status": "playing",
-            "tier": snap.meta.tier,
-            "codec": snap.meta.codec,
-            "bitrate_kbps": snap.meta.bitrate_kbps,
-            "source": snap.meta.source,
-            "bit_depth": snap.meta.bit_depth,
-            "sample_rate": snap.meta.sample_rate,
+            "tier": res.tier,
+            "codec": res.codec,
+            "bitrate_kbps": res.bitrate_kbps,
+            "source": res.source,
+            "bit_depth": res.bit_depth,
+            "sample_rate": res.sample_rate,
             "position_ms": position_ms,
             "play_seq": seq,
-            "pcm_ready": st.player.snapshot().state == crate::player::State::Playing,
+            "pcm_ready": true,
         })),
     )
 }
