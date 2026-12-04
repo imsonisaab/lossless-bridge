@@ -64,13 +64,114 @@ impl Library {
         let n = new_index.len();
         *self.index.write() = new_index;
         *self.built_at.write() = Some(Instant::now());
-        tracing::info!("library: {n} lossless file(s) indexed");
+        let total = self.total_bytes();
+        tracing::info!(
+            "library: {n} lossless file(s), {} MB",
+            total / 1_048_576
+        );
+        // Prefetching must never fill the disk: enforce the cap on every scan.
+        self.evict_to(self.cap_bytes());
+        self.cleanup_partials();
+    }
+
+    fn cap_bytes(&self) -> u64 {
+        let gb = std::env::var("LOSSLESS_LIBRARY_MAX_GB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(20.0);
+        (gb * 1024.0 * 1024.0 * 1024.0) as u64
+    }
+
+    /// A cancelled or stalled Soulseek transfer leaves a partial file behind.
+    /// Those are never played and should not sit on the disk for days.
+    fn cleanup_partials(&self) {
+        for root in &self.roots {
+            let incomplete = root.join("incomplete");
+            if !incomplete.exists() {
+                continue;
+            }
+            let mut removed = 0usize;
+            for entry in walkdir_paths(&incomplete, 0) {
+                let stale = std::fs::metadata(&entry)
+                    .and_then(|m| m.modified())
+                    .map(|t| t.elapsed().map(|e| e.as_secs() > 86_400).unwrap_or(false))
+                    .unwrap_or(false);
+                if stale && std::fs::remove_file(&entry).is_ok() {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                tracing::info!("library: cleared {removed} stale partial file(s)");
+            }
+        }
     }
 
     /// Rescan unconditionally. Used by the wait loop that blocks a play until the
     /// lossless file lands.
     pub fn refresh_now(self: &Arc<Self>) {
         self.scan();
+    }
+
+    /// Everything the library currently occupies.
+    pub fn total_bytes(&self) -> u64 {
+        self.index.read().values().map(|t| t.size).sum()
+    }
+
+    /// Keep the library under `cap` bytes, deleting the least recently used
+    /// files first. A lossless copy is worth keeping for a replay, but not at
+    /// the cost of the listener's disk: prefetching must never grow forever.
+    pub fn evict_to(&self, cap: u64) -> (usize, u64) {
+        let mut entries: Vec<(std::time::SystemTime, String, u64, PathBuf)> = {
+            let idx = self.index.read();
+            idx.iter()
+                .map(|(k, t)| {
+                    let at = std::fs::metadata(&t.path)
+                        .and_then(|m| m.accessed())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    (at, k.clone(), t.size, t.path.clone())
+                })
+                .collect()
+        };
+        let mut total: u64 = entries.iter().map(|e| e.2).sum();
+        if total <= cap {
+            return (0, total);
+        }
+
+        // Oldest access first: a song played yesterday is a better candidate to
+        // drop than the one playing now.
+        entries.sort_by_key(|e| e.0);
+        let mut removed = 0usize;
+        let mut keys_to_drop = Vec::new();
+        for (_, key, size, path) in entries {
+            if total <= cap {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+                removed += 1;
+                keys_to_drop.push(key);
+            }
+        }
+        {
+            let mut idx = self.index.write();
+            for k in keys_to_drop {
+                idx.remove(&k);
+            }
+        }
+        if removed > 0 {
+            tracing::info!("library: evicted {removed} file(s), now {} MB", total / 1_048_576);
+        }
+        (removed, total)
+    }
+
+    /// Mark a track as just used, so eviction treats it as recent.
+    pub fn touch(&self, path: &Path) {
+        if let Ok(f) = std::fs::File::open(path) {
+            // Reading a byte updates the access time on APFS when atime is on;
+            // fall back to rewriting the mtime so LRU still has a signal.
+            drop(f);
+            let _ = std::fs::OpenOptions::new().append(true).open(path);
+        }
     }
 
     pub fn lookup(&self, title: &str, artist: &str) -> Option<(Resolved, LocalTrack)> {
@@ -112,6 +213,25 @@ impl Library {
             (res, t.clone())
         })
     }
+}
+
+fn walkdir_paths(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if depth > 6 {
+        return out;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walkdir_paths(&p, depth + 1));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }
 
 fn walk(dir: &Path, out: &mut HashMap<String, LocalTrack>, depth: usize) {

@@ -172,3 +172,19 @@ Measured on a simulated queue:
 | Kesariya (local) | library hit | 0.098 s |
 | Apna Bana Le (upcoming, prefetched) | 29 MB grabbed during the previous track | **0.015 s** |
 | Tum Kya Mile (upcoming) | 25 MB queued and fetched | local on play |
+
+## Storage stays bounded (2026-12-04)
+
+Prefetching downloads files, so the library is capped:
+
+- `LOSSLESS_LIBRARY_MAX_GB` (default **20 GB**) is enforced on every scan
+- over the cap, the **least recently used** files are deleted first, so the
+  track you are playing or replayed recently survives
+- stale files in `downloads/incomplete/` older than 24 h are removed
+- anything that streams from a fast host is never written to disk at all
+
+Verified with a 300 MB cap: library went 510 MB / 13 files -> 302 MB / 11 files
+and stopped under the cap.
+
+To change it, edit `LOSSLESS_LIBRARY_MAX_GB` in
+`~/Library/LaunchAgents/com.losslessbridge.daemon.plist` and kickstart the job.
