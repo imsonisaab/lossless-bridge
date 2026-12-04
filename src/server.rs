@@ -587,8 +587,27 @@ pub async fn play(
         }
     }
 
-    // A file on disk beats every network path: lossless, and no wait at all.
+    // Sliding window: once this track is chosen, the only files worth keeping
+    // are this one and the next. Everything older is dropped, so the disk cost
+    // stays flat no matter how long the app runs.
+    let mut window: Vec<String> = vec![title.clone()];
+    if let Some(upcoming) = body.upcoming.as_ref() {
+        if let Some(next) = upcoming.first() {
+            if let Some(t) = next
+                .get("title")
+                .and_then(|v| v.as_str())
+                .or_else(|| next.get("name").and_then(|v| v.as_str()))
+            {
+                window.push(t.to_string());
+            }
+        }
+    }
+    // Scan before dropping: the window can only remove files the index knows
+    // about, and on a cold start the index was still empty.
     st.library.refresh_if_stale();
+    st.library.retain_only(&window);
+
+    // A file on disk beats every network path: lossless, and no wait at all.
     if let Some((res, track)) = st.library.lookup(&title, &artist) {
         match std::fs::read(&track.path) {
             Ok(bytes) => {

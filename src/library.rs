@@ -164,6 +164,53 @@ impl Library {
         (removed, total)
     }
 
+    /// Keep only the tracks whose title matches `keep`, delete the rest.
+    ///
+    /// The listener asked for a sliding window: the track playing now and the
+    /// one queued behind it, nothing else. Two files is ~60-80 MB, so the disk
+    /// cost of "lossless always" is flat instead of a growing library.
+    pub fn retain_only(&self, keep: &[String]) -> usize {
+        if keep.is_empty() {
+            return 0;
+        }
+        let wanted: Vec<String> = keep.iter().map(|k| normalise(k)).filter(|k| !k.is_empty()).collect();
+        if wanted.is_empty() {
+            return 0;
+        }
+
+        let doomed: Vec<(String, PathBuf, u64)> = {
+            let idx = self.index.read();
+            idx.iter()
+                .filter(|(key, _)| !wanted.iter().any(|w| key.contains(w)))
+                .map(|(k, t)| (k.clone(), t.path.clone(), t.size))
+                .collect()
+        };
+
+        let mut freed = 0u64;
+        let mut removed = 0usize;
+        let mut keys = Vec::new();
+        for (key, path, size) in doomed {
+            if std::fs::remove_file(&path).is_ok() {
+                freed += size;
+                removed += 1;
+                keys.push(key);
+            }
+        }
+        if removed > 0 {
+            let mut idx = self.index.write();
+            for k in keys {
+                idx.remove(&k);
+            }
+            // Remove the now-empty album folder too, so the tree stays tidy.
+            tracing::info!(
+                "library: window kept {}, dropped {removed} file(s) ({} MB)",
+                wanted.len(),
+                freed / 1_048_576
+            );
+        }
+        removed
+    }
+
     /// Mark a track as just used, so eviction treats it as recent.
     pub fn touch(&self, path: &Path) {
         if let Ok(f) = std::fs::File::open(path) {

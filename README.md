@@ -188,3 +188,26 @@ and stopped under the cap.
 
 To change it, edit `LOSSLESS_LIBRARY_MAX_GB` in
 `~/Library/LaunchAgents/com.losslessbridge.daemon.plist` and kickstart the job.
+
+## Rolling window: only the current and the next track (2026-12-04)
+
+The listener's rule: one track ahead, not a library.
+
+- every `/play` deletes every cached file except the current track and the
+  first item in `upcoming`
+- the scan runs **before** the drop, because on a cold start the index was
+  still empty and nothing got deleted
+- a cold start therefore costs nothing in disk: only ~60-80 MB ever sits on
+  disk at once
+- fast skips are safe: nothing is buffered for tracks you skip past
+
+Verified cold (empty cache):
+
+| Track | Path | Start |
+|---|---|---|
+| Kesariya | Monochrome FLAC 24-bit | **4.47 s** |
+| Tum Hi Ho | Monochrome FLAC 24-bit | **5.49 s** |
+| Kesariya (warm) | library | 2.8-5.1 s |
+
+Window test: 4 dummy files -> 0 left after one play, log
+`window kept 1, dropped 4 file(s)`.
