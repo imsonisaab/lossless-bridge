@@ -89,6 +89,9 @@ pub struct AppState {
     pub output: RwLock<OutputState>,
     pub cache: Mutex<LruCache<CacheKey, Cached>>,
     pub player: Arc<crate::player::Player>,
+    /// Lossless files already on disk (fed by Soulseek). Checked first: a local
+    /// file has no bitrate to outrun.
+    pub library: Arc<crate::library::Library>,
     pub started: Instant,
 }
 
@@ -100,6 +103,11 @@ impl AppState {
             output: RwLock::new(OutputState::default()),
             cache: Mutex::new(LruCache::new(RESOLVE_CACHE_MAX.try_into().unwrap())),
             player: crate::player::Player::new(),
+            library: crate::library::Library::new(vec![std::path::PathBuf::from(
+                std::env::var("LOSSLESS_LIBRARY").unwrap_or_else(|_| {
+                    format!("{}/.local/slskd/downloads", std::env::var("HOME").unwrap_or_default())
+                }),
+            )]),
             started: Instant::now(),
         })
     }
@@ -542,6 +550,45 @@ pub async fn play(
 
     let seq = body.play_seq.unwrap_or(0);
     let play_generation = st.player.bump_generation();
+
+    // A file on disk beats every network path: lossless, and no wait at all.
+    st.library.refresh_if_stale();
+    if let Some((res, track)) = st.library.lookup(&title, &artist) {
+        match std::fs::read(&track.path) {
+            Ok(bytes) => {
+                let meta = Meta {
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    codec: "FLAC".into(),
+                    tier: res.tier.clone(),
+                    source: "local".into(),
+                    bitrate_kbps: 0,
+                    duration_ms: duration_ms as u64,
+                    bit_depth: 16,
+                    sample_rate: 44_100,
+                };
+                if st.player.play(bytes, meta, position_ms).is_ok() {
+                    tracing::info!("playback: local file {}", track.path.display());
+                    return (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "status": "playing",
+                            "tier": res.tier,
+                            "codec": "FLAC",
+                            "bitrate_kbps": 0,
+                            "source": "local",
+                            "bit_depth": 16,
+                            "sample_rate": 44100,
+                            "play_seq": seq,
+                            "position_ms": position_ms,
+                            "pcm_ready": true,
+                        })),
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("library read failed: {e}"),
+        }
+    }
 
     // Deliverability decides the rung here, not only the output device: a
     // source slower than real-time would stutter however good the master is.
