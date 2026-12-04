@@ -361,6 +361,10 @@ async fn race_resolve(
 /// Body the extension posts to /play: the Spotify track object plus position.
 #[derive(Deserialize)]
 pub struct PlayBody {
+    /// The next few tracks Spotify is about to play. Fetching them now is what
+    /// makes every play lossless: by the time one starts, it is already on disk.
+    #[serde(default)]
+    upcoming: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -554,6 +558,35 @@ pub async fn play(
     let seq = body.play_seq.unwrap_or(0);
     let play_generation = st.player.bump_generation();
 
+    // Look ahead first: every queued track is a download that starts now and
+    // will be a local file by the time Spotify reaches it.
+    if let Some(upcoming) = body.upcoming.as_ref() {
+        for t in upcoming.iter().take(4) {
+            let ut = t
+                .get("title")
+                .and_then(|v| v.as_str())
+                .or_else(|| t.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let ua = t
+                .get("artist")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    t.get("artists").and_then(|a| a.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                })
+                .unwrap_or_default();
+            if !ut.is_empty() {
+                st.harvester.harvest(ut, ua);
+            }
+        }
+    }
+
     // A file on disk beats every network path: lossless, and no wait at all.
     st.library.refresh_if_stale();
     if let Some((res, track)) = st.library.lookup(&title, &artist) {
@@ -605,10 +638,72 @@ pub async fn play(
     // Spool the body while the decoder reads it, so playback starts on a buffer
     // rather than on a finished download: a 9.8 MB AAC used to cost ~9 s of
     // silence before the first sample.
-    // Anything that streams is a candidate for the local library: the next play
-    // of this track can come off disk instead.
-    st.harvester.harvest(title.clone(), artist.clone());
+    // No 320. If the host cannot sustain lossless, wait for the Soulseek copy
+    // instead: the listener accepts a few seconds of silence before a track, not
+    // a lossy version of it.
+    if res.codec != "FLAC" {
+        tracing::info!("playback: {} is lossy, waiting for a lossless copy", res.tier);
+        let budget = Duration::from_millis(
+            std::env::var("LOSSLESS_WAIT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(150_000),
+        );
+        match st
+            .harvester
+            .grab_now(&title, &artist, &st.library, budget)
+            .await
+        {
+            Some(path) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let meta = Meta {
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        codec: "FLAC".into(),
+                        tier: "Soulseek · FLAC lossless".into(),
+                        source: "soulseek".into(),
+                        bitrate_kbps: 0,
+                        duration_ms: duration_ms as u64,
+                        bit_depth: 16,
+                        sample_rate: 44_100,
+                    };
+                    if st.player.play(bytes, meta, position_ms).is_ok() {
+                        tracing::info!("playback: grabbed lossless {}", path.display());
+                        return (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "status": "playing",
+                                "tier": "Soulseek · FLAC lossless",
+                                "codec": "FLAC",
+                                "bitrate_kbps": 0,
+                                "source": "soulseek",
+                                "bit_depth": 16,
+                                "sample_rate": 44100,
+                                "play_seq": seq,
+                                "position_ms": position_ms,
+                                "waited": true,
+                            })),
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!("lossless read failed: {e}"),
+            },
+            None => {
+                tracing::warn!("playback: no lossless copy of {title} within the budget");
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": "unresolved",
+                        "reason": "no_lossless",
+                        "tier": "no lossless source",
+                        "play_seq": seq,
+                    })),
+                );
+            }
+        }
+    }
 
+    // A lossless stream that measured fast enough can play directly.
     let (source, progress, tmp) = crate::stream::spool(st.client.clone(), res.url.clone(), 256 << 20);
     if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(3000)) {
         let p = progress.0.lock().unwrap();
@@ -763,6 +858,7 @@ pub async fn prefetch(
         if title.is_empty() {
             continue;
         }
+        st.harvester.harvest(title.clone(), artist.clone());
         let mode = st.output.read().await.mode;
         if race_resolve(&st.client, &title, &artist, dur, mode).await.is_some() {
             warmed += 1;

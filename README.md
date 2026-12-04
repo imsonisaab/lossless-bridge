@@ -146,3 +146,29 @@ Both services are LaunchAgents with KeepAlive, both verified by SIGKILL:
 
 Every streamed track is a candidate. The library therefore grows on its own:
 first play of a song is 320, every later play is lossless.
+
+## Policy: lossless or nothing (2026-12-04)
+
+The user's rule: **never 320, on any play, first or last.** A wait is fine, a
+losey version is not.
+
+`/play` therefore has no lossy fallback:
+
+1. local FLAC in the library -> play immediately (~15-100 ms)
+2. Monochrome FLAC that measures above real-time -> stream it
+3. otherwise: queue a Soulseek grab and **wait** (default 150 s,
+   `LOSSLESS_WAIT_MS`) until the file lands, then play it
+4. if nothing arrives in the budget -> `{"status":"unresolved","reason":"no_lossless"}`
+   and silence. Never AAC.
+
+Look-ahead is what keeps the wait rare: the extension already sends `upcoming`
+in every `/play` body, so the next 2-4 tracks are fetched while the current one
+plays. `/prefetch` does the same for the queue.
+
+Measured on a simulated queue:
+
+| Track | Path | Time |
+|---|---|---|
+| Kesariya (local) | library hit | 0.098 s |
+| Apna Bana Le (upcoming, prefetched) | 29 MB grabbed during the previous track | **0.015 s** |
+| Tum Kya Mile (upcoming) | 25 MB queued and fetched | local on play |

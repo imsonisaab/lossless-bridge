@@ -58,23 +58,27 @@ impl Harvester {
             }
         }
 
+        tracing::info!("harvest: searching for {title}");
         let me = Arc::clone(self);
         tokio::spawn(async move {
             match me.find(&title, &artist).await {
                 Ok(n) if n > 0 => tracing::info!("harvest: queued {n} file(s) for {title}"),
-                Ok(_) => tracing::debug!("harvest: nothing lossless for {title}"),
-                Err(e) => tracing::debug!("harvest: {title}: {e}"),
+                Ok(_) => tracing::info!("harvest: nothing lossless for {title}"),
+                Err(e) => tracing::info!("harvest: {title}: {e}"),
             }
         });
     }
 
     async fn find(&self, title: &str, artist: &str) -> Result<usize, String> {
-        // Soulseek matches filenames, so a two-word query beats a full title.
-        let query = format!("{title} {artist}")
+        // Search the bare title: adding the artist makes most peers return
+        // nothing, because it is not in their filename. The artist is applied
+        // afterwards as a filter, not as a query term.
+        let query = title
             .split_whitespace()
             .take(4)
             .collect::<Vec<_>>()
             .join(" ");
+        let _ = artist;
 
         let started: serde_json::Value = self
             .client
@@ -139,12 +143,13 @@ impl Harvester {
                 let n = norm(name);
                 // Both words must appear somewhere in the path, else a search for
                 // "Kesariya" happily returns every other Kesariya.
-                if !n.contains(&want_title) || (!want_artist.is_empty() && !n.contains(&want_artist)) {
+                if !n.contains(&want_title) {
                     continue;
                 }
+                let artist_bonus = if !want_artist.is_empty() && n.contains(&want_artist) { 1 } else { 0 };
                 let depth = f.get("bitDepth").and_then(|v| v.as_i64()).unwrap_or(16);
                 // Prefer hi-res, then a fast peer.
-                let score = depth * 1_000_000 + speed / 1024;
+                let score = depth * 1_000_000 + artist_bonus * 100_000 + speed / 1024;
                 cands.push((score, user.to_string(), name.to_string(), size));
             }
         }
@@ -197,6 +202,35 @@ fn norm(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+
+impl Harvester {
+    /// Block until a lossless copy of this track is on disk, or the deadline
+    /// passes. This is what makes "never 320" possible: the listener waits a
+    /// few seconds instead of hearing a lossy stream.
+    pub async fn grab_now(
+        self: &Arc<Self>,
+        title: &str,
+        artist: &str,
+        library: &Arc<crate::library::Library>,
+        budget: Duration,
+    ) -> Option<std::path::PathBuf> {
+        if !self.enabled() {
+            return None;
+        }
+        // One search, fire and forget; then watch the library.
+        self.harvest(title.to_string(), artist.to_string());
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline {
+            library.refresh_now();
+            if let Some((_, t)) = library.lookup(title, artist) {
+                return Some(t.path);
+            }
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        None
+    }
 }
 
 #[cfg(test)]

@@ -67,6 +67,12 @@ impl Library {
         tracing::info!("library: {n} lossless file(s) indexed");
     }
 
+    /// Rescan unconditionally. Used by the wait loop that blocks a play until the
+    /// lossless file lands.
+    pub fn refresh_now(self: &Arc<Self>) {
+        self.scan();
+    }
+
     pub fn lookup(&self, title: &str, artist: &str) -> Option<(Resolved, LocalTrack)> {
         let idx = self.index.read();
         if idx.is_empty() {
