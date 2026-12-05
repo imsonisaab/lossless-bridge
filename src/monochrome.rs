@@ -39,7 +39,25 @@ const DURATION_GUARD_MS: i64 = 8_000;
 /// Title tokens that mean "not the recording Spotify reported". A candidate
 /// carrying one the query did not ask for is rejected, not demoted.
 const VERSION_TOKENS: &[&str] = &[
-    "remix", "reprise", "live", "cover", "karaoke", "instrumental", "slowed", "sped", "extended",
+    "remix",
+    "reprise",
+    "live",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "slowed",
+    "sped",
+    "extended",
+    "unplugged",
+    "acoustic",
+    "lofi",
+    "mashup",
+    "edit",
+    "demo",
+    "piano",
+    "tribute",
+    "orchestral",
+    "8d",
 ];
 
 /// FLAC depth assumed when the mirror does not report one; 16-bit is the floor
@@ -208,11 +226,15 @@ fn candidate_score(t: &serde_json::Value, q: &Query<'_>) -> Option<Score> {
     let isrc = normalise_isrc(t.get("isrc").and_then(|i| i.as_str()).unwrap_or(""));
 
     // Duration in milliseconds, tolerating a seconds-valued field.
-    let dur_ms = t
+    let raw = t
         .get("duration")
         .and_then(|d| d.as_i64())
         .or_else(|| t.get("duration").and_then(|d| d.as_f64()).map(|f| f as i64))
         .unwrap_or(0);
+    // A mirror reporting seconds ("268") would otherwise land ~4 minutes off
+    // and be rejected by the 8 s guard. Under 10_000 is a duration in seconds,
+    // not milliseconds, for any real song.
+    let dur_ms = if raw > 0 && raw < 10_000 { raw * 1000 } else { raw };
 
     let dur_delta = if q.wanted_ms > 0 && dur_ms > 0 {
         (dur_ms - q.wanted_ms as i64).abs()
@@ -281,11 +303,21 @@ fn version_tokens(s: &str) -> Vec<String> {
 fn normalise(s: &str) -> String {
     s.to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if keep_char(c) { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Keep combining marks (Devanagari vowel signs, Arabic diacritics, Latin
+/// combining accents): `is_alphanumeric` is false for Mn/Mc, so normalising
+/// shattered Hindi/Arabic titles into consonant soup.
+fn keep_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{0900}'..='\u{097F}').contains(&c)
+        || ('\u{0600}'..='\u{06FF}').contains(&c)
 }
 
 /// Token-overlap score in 0.0..=1.0. Enough to rank candidates, no new dependency.

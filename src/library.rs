@@ -29,6 +29,16 @@ const VERSION_TOKENS: &[&str] = &[
     "slowed",
     "sped",
     "extended",
+    "unplugged",
+    "acoustic",
+    "lofi",
+    "mashup",
+    "edit",
+    "demo",
+    "piano",
+    "tribute",
+    "orchestral",
+    "8d",
 ];
 
 /// A file whose mtime is this recent is still being written by a Soulseek
@@ -42,7 +52,7 @@ pub struct LocalTrack {
 }
 
 pub struct Library {
-    index: RwLock<HashMap<String, LocalTrack>>,
+    index: RwLock<HashMap<PathBuf, LocalTrack>>,
     roots: Vec<PathBuf>,
     built_at: RwLock<Option<Instant>>,
 }
@@ -140,14 +150,14 @@ impl Library {
     /// files first. A lossless copy is worth keeping for a replay, but not at
     /// the cost of the listener's disk: prefetching must never grow forever.
     pub fn evict_to(&self, cap: u64) -> (usize, u64) {
-        let mut entries: Vec<(std::time::SystemTime, String, u64, PathBuf)> = {
+        let mut entries: Vec<(std::time::SystemTime, PathBuf, u64)> = {
             let idx = self.index.read();
             idx.iter()
                 .map(|(k, t)| {
                     let at = std::fs::metadata(&t.path)
                         .and_then(|m| m.accessed())
                         .unwrap_or(std::time::UNIX_EPOCH);
-                    (at, k.clone(), t.size, t.path.clone())
+                    (at, k.clone(), t.size)
                 })
                 .collect()
         };
@@ -157,18 +167,19 @@ impl Library {
         }
 
         // Oldest access first: a song played yesterday is a better candidate to
-        // drop than the one playing now.
-        entries.sort_by_key(|e| e.0);
+        // drop than the one playing now. Ties broken by path so the choice is
+        // deterministic.
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut removed = 0usize;
         let mut keys_to_drop = Vec::new();
-        for (_, key, size, path) in entries {
+        for (_, path, size) in entries {
             if total <= cap {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(size);
                 removed += 1;
-                keys_to_drop.push(key);
+                keys_to_drop.push(path);
             }
         }
         {
@@ -211,11 +222,11 @@ impl Library {
         // filename normalises to something the rest of the window dislikes.
         let current = window[0].clone();
 
-        let doomed: Vec<(String, PathBuf, u64)> = {
+        let doomed: Vec<(PathBuf, u64)> = {
             let idx = self.index.read();
             // Snapshot + sort: the same index state must yield the same set of
             // deletions, never whatever order the HashMap happens to iterate in.
-            let mut all: Vec<(&String, &LocalTrack)> = idx.iter().collect();
+            let mut all: Vec<(&PathBuf, &LocalTrack)> = idx.iter().collect();
             all.sort_by(|a, b| a.0.cmp(b.0));
             all.into_iter()
                 .filter(|(_, track)| {
@@ -234,18 +245,18 @@ impl Library {
                     }
                     true
                 })
-                .map(|(k, t)| (k.clone(), t.path.clone(), t.size))
+                .map(|(k, t)| (k.clone(), t.size))
                 .collect()
         };
 
         let mut freed = 0u64;
         let mut removed = 0usize;
         let mut keys = Vec::new();
-        for (key, path, size) in doomed {
+        for (path, size) in doomed {
             if std::fs::remove_file(&path).is_ok() {
                 freed += size;
                 removed += 1;
-                keys.push(key);
+                keys.push(path);
             }
         }
         if removed > 0 {
@@ -295,7 +306,7 @@ impl Library {
         // Rank every candidate, then take the best: a plain HashMap scan lets
         // iteration order decide a tie, which is how "(Reprise)" could beat the
         // real title.
-        let mut scored: Vec<(u32, &String, &LocalTrack)> = idx
+        let mut scored: Vec<(u32, &PathBuf, &LocalTrack)> = idx
             .iter()
             .filter(|(_, track)| {
                 let stem = normalise(&track_stem(&track.path));
@@ -342,7 +353,7 @@ fn walkdir_paths(dir: &Path, depth: usize) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, out: &mut HashMap<String, LocalTrack>, depth: usize) {
+fn walk(dir: &Path, out: &mut HashMap<PathBuf, LocalTrack>, depth: usize) {
     if depth > 6 {
         return;
     }
@@ -371,21 +382,31 @@ fn walk(dir: &Path, out: &mut HashMap<String, LocalTrack>, depth: usize) {
         if size < 1_000_000 {
             continue;
         }
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let parent = p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-        let key = format!("{} {}", normalise(stem), normalise(parent));
-        out.insert(key, LocalTrack { path: p, size });
+        // Key by the file path itself: a normalised "title parent" string
+        // collides as soon as two files share a name, silently dropping one
+        // from the index.
+        out.insert(p.clone(), LocalTrack { path: p, size });
     }
 }
 
 fn normalise(s: &str) -> String {
     s.to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if keep_char(c) { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Keep combining marks (Devanagari vowel signs, Arabic diacritics, Latin
+/// combining accents): `is_alphanumeric` is false for Mn/Mc, so normalising
+/// shattered Hindi/Arabic titles into consonant soup.
+fn keep_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{0900}'..='\u{097F}').contains(&c)
+        || ('\u{0600}'..='\u{06FF}').contains(&c)
 }
 
 fn tokens(s: &str) -> Vec<String> {
@@ -433,7 +454,7 @@ fn strip_suffixes(s: &str) -> String {
             end = at.min(end);
         }
     }
-    s[..end].to_string()
+    lower[..end].to_string()
 }
 
 /// The title's words, with the suffix noise and any leading album numbering

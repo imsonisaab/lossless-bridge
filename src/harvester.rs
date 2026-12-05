@@ -130,7 +130,9 @@ impl Harvester {
             }
         }
 
-        let want_title = norm(title);
+        // The raw title, not the normalised one: strip_suffixes looks for "("
+        // and " - from ", which norm() has already flattened away.
+        let raw_title = title;
         let want_artist = norm(artist);
         let mut cands: Vec<(i64, String, String, u64)> = Vec::new();
 
@@ -156,14 +158,23 @@ impl Harvester {
                 // The bare title must match on tokens, so "Kesariya (From
                 // Brahmastra)" finds a peer file called "01 - Kesariya", while a
                 // search for "Tum Hi Ho" never returns "Tum Hi Ho (Reprise)".
-                if !tokens_match(&n, &want_title) {
+                if !tokens_match(&n, raw_title) {
                     continue;
                 }
                 // A version token the listener did not ask for disqualifies it.
-                if has_unasked_version(&n, &want_title) {
+                // Judged on the filename stem only: a peer's "C:\Music\Live
+                // Cuts\..." directory is not part of the recording's name.
+                let stem = name.rsplit('\\').next().unwrap_or(name);
+                if has_unasked_version(&norm(stem), raw_title) {
                     continue;
                 }
-                let artist_bonus = if !want_artist.is_empty() && tokens(&n).iter().any(|t| tokens(&want_artist).contains(t)) { 1 } else { 0 };
+                // Artist bonus needs a real name word, not "the"/"singh": a
+                // single common token is not evidence it is the right artist.
+                let artist_bonus = if !want_artist.is_empty() && artist_matches(&n, &want_artist) {
+                    1
+                } else {
+                    0
+                };
                 let depth = f.get("bitDepth").and_then(|v| v.as_i64()).unwrap_or(16);
                 // Artist first: a 16-bit original beats a 24-bit cover by
                 // someone else. Hi-res and a fast peer break the tie below.
@@ -215,11 +226,21 @@ fn read_key(path: &str) -> Option<String> {
 fn norm(s: &str) -> String {
     s.to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if keep_char(c) { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Keep combining marks (Devanagari vowel signs, Arabic diacritics, Latin
+/// combining accents): `is_alphanumeric` is false for Mn/Mc, so normalising
+/// shattered Hindi/Arabic titles into consonant soup.
+fn keep_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{0900}'..='\u{097F}').contains(&c)
+        || ('\u{0600}'..='\u{06FF}').contains(&c)
 }
 
 /// Version tokens a peer file may carry that the listener never asked for: a
@@ -234,10 +255,31 @@ const VERSION_TOKENS: &[&str] = &[
     "slowed",
     "sped",
     "extended",
+    "unplugged",
+    "acoustic",
+    "lofi",
+    "mashup",
+    "edit",
+    "demo",
+    "piano",
+    "tribute",
+    "orchestral",
+    "8d",
 ];
 
 fn tokens(s: &str) -> Vec<String> {
     s.split_whitespace().map(|w| w.to_string()).collect()
+}
+
+/// True when the candidate carries at least one meaningful word of the wanted
+/// artist. A shared stopword ("the") or one common surname token is not
+/// evidence that this file is by the same artist.
+fn artist_matches(candidate: &str, want_artist: &str) -> bool {
+    const STOPWORDS: &[&str] = &["the", "a", "an", "of", "and", "to", "in", "on", "for", "with"];
+    let have = tokens(candidate);
+    tokens(want_artist)
+        .iter()
+        .any(|t| !STOPWORDS.contains(&t.as_str()) && have.contains(t))
 }
 
 /// Does every word of `want_title` appear in the candidate path? A bare
@@ -258,7 +300,7 @@ fn tokens_match(candidate: &str, want_title: &str) -> bool {
 /// A version token ("(Remix)", "Live") is kept: it is a different recording.
 fn strip_suffixes(s: &str) -> String {
     let lower = s.to_lowercase();
-    let mut end = s.len();
+    let mut end = lower.len();
     if let Some(open) = lower.rfind('(') {
         if let Some(close) = lower.rfind(')') {
             if close > open {
@@ -277,17 +319,17 @@ fn strip_suffixes(s: &str) -> String {
         }
     }
     for marker in [" - from ", " - feat", " - feat.", " - with ", " - prod"] {
-        if let Some(at) = lower[..end.min(lower.len())].rfind(marker) {
+        if let Some(at) = lower[..end].rfind(marker) {
             end = at.min(end);
         }
     }
-    s[..end].to_string()
+    lower[..end].to_string()
 }
 
 /// True when a normalised candidate path carries a version token the query
 /// did not ask for.
 fn has_unasked_version(candidate: &str, want_title: &str) -> bool {
-    let want = tokens(&strip_suffixes(want_title));
+    let want = tokens(&norm(&strip_suffixes(want_title)));
     tokens(candidate)
         .iter()
         .any(|tok| VERSION_TOKENS.contains(&tok.as_str()) && !want.contains(tok))
@@ -335,9 +377,10 @@ mod tests {
     fn from_suffixed_query_matches_a_numbered_peer_file() {
         // The listener knows the film; the peer named the file "01 - Kesariya".
         // strip_suffixes drops "(From Brahmastra)" from the raw query, leaving
-        // "Kesariya", which then matches the numbered file on tokens.
-        assert_eq!(strip_suffixes("Kesariya (From Brahmastra)").trim(), "Kesariya");
-        assert_eq!(strip_suffixes("Kesariya - From Brahmastra").trim(), "Kesariya");
+        // "kesariya", which then matches the numbered file on tokens. Output is
+        // lowercased: the UTF-8-safe slice is taken from the lowercased string.
+        assert_eq!(strip_suffixes("Kesariya (From Brahmastra)").trim(), "kesariya");
+        assert_eq!(strip_suffixes("Kesariya - From Brahmastra").trim(), "kesariya");
         assert!(tokens_match("01 - kesariya arijit singh", "Kesariya (From Brahmastra)"));
     }
 
