@@ -32,8 +32,9 @@ use crate::resolver::Resolved;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_millis(9000);
 /// A candidate more than this far from Spotify's duration is a different
-/// recording, not the track. 8 s absorbs fades and radio edits; the old 25 s
-/// guard was loose enough to accept a lyric video or a live cut.
+/// recording, not the track. 30 s absorbs fades, radio edits and the 10-20 s
+/// catalogue drift real film songs carry; version tokens (live/remix) are
+/// rejected separately, so the guard no longer needs to be tight.
 const DURATION_GUARD_MS: i64 = 30_000;
 
 /// Title tokens that mean "not the recording Spotify reported". A candidate
@@ -261,8 +262,8 @@ fn candidate_score(t: &serde_json::Value, q: &Query<'_>) -> Option<Score> {
         .or_else(|| t.get("duration").and_then(|d| d.as_f64()).map(|f| f as i64))
         .unwrap_or(0);
     // A mirror reporting seconds ("268") would otherwise land ~4 minutes off
-    // and be rejected by the 8 s guard. Under 10_000 is a duration in seconds,
-    // not milliseconds, for any real song.
+    // and be rejected by the duration guard. Under 10_000 is a duration in
+    // seconds, not milliseconds, for any real song.
     let dur_ms = if raw > 0 && raw < 10_000 { raw * 1000 } else { raw };
 
     let dur_delta = if q.wanted_ms > 0 && dur_ms > 0 {
@@ -293,8 +294,8 @@ fn candidate_score(t: &serde_json::Value, q: &Query<'_>) -> Option<Score> {
 
     Some(Score {
         isrc_match,
-        artist_score: similarity(&normalise(&artists), &normalise(q.wanted_artist)),
-        title_score: similarity(&normalise(title), &normalise(q.wanted_title)),
+        artist_score: similarity(&normalise(q.wanted_artist), &normalise(&artists)),
+        title_score: similarity(&normalise(q.wanted_title), &normalise(title)),
         bit_depth: bit_depth(t),
         dur_delta,
     })
@@ -350,6 +351,15 @@ fn keep_char(c: char) -> bool {
 }
 
 /// Token-overlap score in 0.0..=1.0. Enough to rank candidates, no new dependency.
+///
+/// The wanted side is the query (short); the candidate side is the mirror title
+/// (long, often with "(From Movie)" / "- Remastered" suffixes). Scoring against
+/// `max(len)` punishes the candidate for extra tokens it cannot help: "Kesariya
+/// (From Brahmastra)" vs "Kesariya" scored 1/3 = 0.33 and was rejected. Real
+/// film songs carry those suffixes, so the denominator is the WANTED length:
+/// every wanted token found is a full match, and extra candidate tokens are
+/// ignored. The other direction (candidate shorter than wanted) still uses the
+/// wanted length, so a missing token cannot score 1.0.
 fn similarity(a: &str, b: &str) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -365,7 +375,9 @@ fn similarity(a: &str, b: &str) -> f64 {
             hits += 1;
         }
     }
-    hits as f64 / aw.len().max(bw.len()) as f64
+    // `a` is the wanted side in every call (title/artist of the request);
+    // `b` is the candidate. Extra candidate tokens must not dilute the score.
+    hits as f64 / aw.len() as f64
 }
 
 #[cfg(test)]
@@ -432,6 +444,26 @@ mod tests {
     #[test]
     fn normalise_strips_punctuation() {
         assert_eq!(normalise("Starboy (feat. Daft Punk)"), "starboy feat daft punk");
+    }
+
+    /// "(From Movie)" suffixes must not kill an exact title match (FN-1).
+    #[test]
+    fn from_movie_suffix_does_not_reject() {
+        let t = track("Kesariya (From Brahmastra)", &["Arijit Singh"], 268_000, "", true, 24);
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        let s = candidate_score(&t, &qq).expect("movie-suffixed title must match");
+        assert!(s.title_score >= 0.5, "title_score {}", s.title_score);
+    }
+
+    /// The score is asymmetric on purpose: the WANTED side is the denominator.
+    /// A candidate that carries every wanted token scores 1.0 however many
+    /// extra tokens it has; a candidate missing one cannot.
+    #[test]
+    fn score_is_wanted_side_denominator() {
+        assert_eq!(similarity("kesariya", "kesariya from brahmastra"), 1.0);
+        assert_eq!(similarity("kesariya brahma", "kesariya"), 0.5);
+        assert_eq!(similarity("kesariya", "kesariya"), 1.0);
     }
 
     #[test]

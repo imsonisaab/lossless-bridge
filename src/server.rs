@@ -177,6 +177,10 @@ pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
                     "artist": m.artist,
                     "tier": m.tier,
                     "codec": m.codec,
+                    // The extension compares this against its own currentUri
+                    // every progress tick; without it sameUri is always false
+                    // and the track restarts forever (mute/restart loop).
+                    "track_uri": m.track_uri,
                 }))
             }
         },
@@ -304,6 +308,12 @@ pub struct PlayBody {
     play_seq: Option<u64>,
     #[serde(default)]
     crossfade_ms: Option<u64>,
+    /// Spotify's track URI (spotify:track:...). Echoed back in /status so the
+    /// extension's sameUri check can succeed.
+    #[serde(default)]
+    track_uri: Option<String>,
+    #[serde(default)]
+    uri: Option<String>,
 }
 
 fn first_string(a: Option<String>, b: Option<String>) -> String {
@@ -373,6 +383,13 @@ pub async fn play(
 
     let seq = body.play_seq.unwrap_or(0);
     let play_generation = st.player.bump_generation();
+    // The extension matches /status.current.track_uri against its own URI;
+    // echo back what Spotify sent so the comparison can succeed.
+    let track_uri = body
+        .track_uri
+        .clone()
+        .or_else(|| body.uri.clone())
+        .unwrap_or_default();
 
     // Look ahead first: every queued track is a download that starts now and
     // will be a local file by the time Spotify reaches it.
@@ -431,7 +448,7 @@ pub async fn play(
         match std::fs::read(&track.path) {
             Ok(bytes) => {
                 let meta = Meta {
-                    track_uri: String::new(),
+                    track_uri: track_uri.clone(),
                     title: title.clone(),
                     artist: artist.clone(),
                     codec: "FLAC".into(),
@@ -493,7 +510,7 @@ pub async fn play(
             Some(fb) => {
                 tracing::info!("playback: no lossless for {title}, using {}", fb.tier);
                 let fb_meta = Meta {
-                    track_uri: String::new(),
+                    track_uri: track_uri.clone(),
                     title: title.clone(),
                     artist: artist.clone(),
                     codec: fb.codec.clone(),
@@ -582,7 +599,7 @@ pub async fn play(
             Some(path) => match std::fs::read(&path) {
                 Ok(bytes) => {
                     let meta = Meta {
-                    track_uri: String::new(),
+                    track_uri: track_uri.clone(),
                         title: title.clone(),
                         artist: artist.clone(),
                         codec: "FLAC".into(),
@@ -663,7 +680,7 @@ pub async fn play(
         if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
             tracing::info!("playback: falling back to {} for {title}", fb.tier);
             let fb_meta = Meta {
-                    track_uri: String::new(),
+                    track_uri: track_uri.clone(),
                 title: title.clone(),
                 artist: artist.clone(),
                 codec: fb.codec.clone(),
@@ -674,29 +691,26 @@ pub async fn play(
                 bit_depth: 0,
                 sample_rate: 44_100,
             };
-            let (src, prog, t) = crate::stream::spool_media(
-                st.client.clone(),
-                fb.url.clone(),
-                256 << 20,
-                std::env::temp_dir().join(format!(
-                    "lossless-fb-{}-{}.m4a",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0)
-                )),
-            );
+            let fb_dest = std::env::temp_dir().join(format!(
+                "lossless-fb-{}-{}.m4a",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let (src, prog, _part) =
+                crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, fb_dest.clone());
             // The 320 body is an MP4: play it only once it is whole, or the
             // decoder reads a truncated mdat and goes silent (the bug behind
             // "song never starts, then native blips"). A sub-second download
             // costs ~1.5 s here and removes every overread/end-of-stream path.
             let complete = crate::stream::Growing::wait_complete(&prog, Duration::from_secs(30));
             if complete {
-                match std::fs::read(&t) {
+                match std::fs::read(&fb_dest) {
                     Ok(bytes) if !bytes.is_empty() => {
                         if st.player.play(bytes, fb_meta, position_ms).is_ok() {
-                            let _ = std::fs::remove_file(&t);
+                            let _ = std::fs::remove_file(&fb_dest);
                             drop(src);
                             return (
                                 StatusCode::OK,
@@ -716,29 +730,26 @@ pub async fn play(
                     Ok(_) => tracing::warn!("playback: 320 body empty for {title}"),
                     Err(e) => tracing::warn!("playback: 320 body unreadable ({e})"),
                 }
-                let _ = std::fs::remove_file(&t);
+                let _ = std::fs::remove_file(&fb_dest);
             } else if let Some(fb2) = {
                 // Truncated/slow host: one retry, still silent on failure.
                 tracing::warn!("playback: 320 body incomplete for {title}, retrying once");
                 crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await
             } {
-                let (src2, prog2, t2) = crate::stream::spool_media(
-                    st.client.clone(),
-                    fb2.url.clone(),
-                    256 << 20,
-                    std::env::temp_dir().join(format!(
-                        "lossless-fb-{}-{}.m4a",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0)
-                    )),
-                );
+                let fb2_dest = std::env::temp_dir().join(format!(
+                    "lossless-fb-{}-{}.m4a",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let (src2, prog2, _part2) =
+                    crate::stream::spool_media(st.client.clone(), fb2.url.clone(), 256 << 20, fb2_dest.clone());
                 if crate::stream::Growing::wait_complete(&prog2, Duration::from_secs(20)) {
-                    if let Ok(bytes) = std::fs::read(&t2) {
+                    if let Ok(bytes) = std::fs::read(&fb2_dest) {
                         if !bytes.is_empty() && st.player.play(bytes, fb_meta, position_ms).is_ok() {
-                            let _ = std::fs::remove_file(&t2);
+                            let _ = std::fs::remove_file(&fb2_dest);
                             drop(src2);
                             return (
                                 StatusCode::OK,
@@ -756,7 +767,7 @@ pub async fn play(
                         }
                     }
                 }
-                let _ = std::fs::remove_file(&t2);
+                let _ = std::fs::remove_file(&fb2_dest);
             }
         }
         return (
@@ -778,7 +789,7 @@ pub async fn play(
     }
 
     let meta = Meta {
-                    track_uri: String::new(),
+                    track_uri: track_uri.clone(),
         title: title.clone(),
         artist,
         codec: res.codec.clone(),
