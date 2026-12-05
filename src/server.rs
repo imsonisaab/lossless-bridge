@@ -96,7 +96,11 @@ impl AppState {
         Arc::new(Self {
             client: crate::http_client(),
             output: RwLock::new(OutputState::default()),
-            cache: Mutex::new(LruCache::new(RESOLVE_CACHE_MAX.try_into().unwrap())),
+            // NonZeroUsize::new is constant-folded; the fallback cannot be hit
+            // for a non-zero RESOLVE_CACHE_MAX and keeps the daemon panic-free.
+            cache: Mutex::new(LruCache::new(
+                std::num::NonZeroUsize::new(RESOLVE_CACHE_MAX).unwrap_or(std::num::NonZeroUsize::MIN),
+            )),
             player: crate::player::Player::new(),
             harvester: crate::harvester::Harvester::new(),
             library: crate::library::Library::new(vec![std::path::PathBuf::from(
@@ -571,7 +575,7 @@ pub async fn play(
     let (source, progress, tmp) =
         crate::stream::spool_to(st.client.clone(), res.url.clone(), 256 << 20, dest);
     if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(800)) {
-        let p = progress.0.lock().unwrap();
+        let p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = &p.failed {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -794,6 +798,20 @@ pub async fn health() -> impl IntoResponse {
 /// drive a local socket that can fetch arbitrary URLs.
 const SPOTIFY_ORIGIN: &str = "https://xpui.app.spotify.com";
 
+// Header values are fixed at compile time: `HeaderValue::from_static` is
+// debug-asserted valid, so in release (panic = "abort") a bad constant can
+// never take the daemon down. The old `.parse().unwrap()` on a request path is
+// gone.
+fn cors_headers() -> axum::http::HeaderMap {
+    use axum::http::header;
+    let mut h = axum::http::HeaderMap::new();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static(SPOTIFY_ORIGIN));
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, axum::http::HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, axum::http::HeaderValue::from_static("content-type, range"));
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, axum::http::HeaderValue::from_static("86400"));
+    h
+}
+
 async fn cors(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
     // Answer preflight before routing: a preflight never reaches a handler, so
@@ -801,29 +819,15 @@ async fn cors(req: axum::extract::Request, next: axum::middleware::Next) -> axum
     if req.method() == axum::http::Method::OPTIONS {
         let mut resp = axum::response::Response::new(axum::body::Body::empty());
         *resp.status_mut() = StatusCode::NO_CONTENT;
-        let h = resp.headers_mut();
-        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, SPOTIFY_ORIGIN.parse().unwrap());
-        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
-        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type, range".parse().unwrap());
-        h.insert(header::ACCESS_CONTROL_MAX_AGE, "86400".parse().unwrap());
+        *resp.headers_mut() = cors_headers();
         return resp;
     }
     let mut resp = next.run(req).await;
-    let h = resp.headers_mut();
-    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, SPOTIFY_ORIGIN.parse().unwrap());
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        "GET, POST, OPTIONS".parse().unwrap(),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        "content-type, range".parse().unwrap(),
-    );
-    h.insert(
+    resp.headers_mut().extend(cors_headers());
+    resp.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        "content-length, content-range, accept-ranges".parse().unwrap(),
+        axum::http::HeaderValue::from_static("content-length, content-range, accept-ranges"),
     );
-    h.insert(header::ACCESS_CONTROL_MAX_AGE, "86400".parse().unwrap());
     resp
 }
 
@@ -876,4 +880,75 @@ pub async fn serve(port: u16) -> anyhow::Result<()> {
 async fn seek_probe() {
     // Keeps the AsyncSeekExt import honest if streaming moves to a file cursor.
     let _ = tokio::fs::File::open("/dev/null").await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tower::ServiceExt; // tower 0.5 `util` feature: oneshot
+
+    fn test_router() -> Router {
+        router(AppState::new())
+    }
+
+    #[tokio::test]
+    async fn health_returns_200() {
+        let resp = test_router()
+            .oneshot(Request::builder().method(Method::GET).uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn play_empty_body_is_400() {
+        // No title -> clean 400, never a 500 or a panic.
+        let resp = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/play")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn status_returns_valid_json_body() {
+        // Audit item 3: /status must answer valid JSON even with the player
+        // idle/mid-error (no track has ever played in this test).
+        let resp = test_router()
+            .oneshot(Request::builder().method(Method::GET).uri("/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("status body read");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("status body must be valid JSON");
+        assert_eq!(v["daemon"], "spotify-lossless-bridge");
+        assert!(v.get("playback").is_some(), "status must always carry a playback object");
+    }
+
+    #[tokio::test]
+    async fn control_stop_returns_200() {
+        let resp = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/control")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"stop"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }

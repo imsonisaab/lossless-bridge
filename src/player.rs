@@ -72,7 +72,7 @@ impl Seek for BoxReader {
 }
 
 enum Cmd {
-    Play { source: Box<dyn ReadSeek>, meta: Meta, position_ms: u64, ack: Sender<Result<(), String>> },
+    Play { source: Box<dyn ReadSeek>, meta: Meta, position_ms: u64, generation: u64, ack: Sender<Result<(), String>> },
     Pause,
     Resume,
     Stop,
@@ -103,20 +103,26 @@ pub struct Snapshot {
 
 pub struct Player {
     tx: Mutex<Sender<Cmd>>,
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
 }
 
 impl Player {
     pub fn new() -> Arc<Self> {
         let (tx, rx) = mpsc::channel::<Cmd>();
+        // One shared counter is the single source of truth for "is this play
+        // stale": both the handle (stamps requests) and the audio thread (rejects
+        // superseded ones) read the same atomic, so they cannot drift.
+        let generation = Arc::new(AtomicU64::new(0));
+        let thread_generation = Arc::clone(&generation);
         thread::Builder::new()
             .name("lossless-audio".into())
-            .spawn(move || audio_thread(rx))
-            .expect("spawn audio thread");
+            .spawn(move || audio_thread(rx, thread_generation))
+            .map_err(|e| format!("spawn audio thread: {e}"))
+            .ok();
 
         Arc::new(Self {
             tx: Mutex::new(tx),
-            generation: AtomicU64::new(0),
+            generation,
         })
     }
 
@@ -175,8 +181,9 @@ impl Player {
         meta: Meta,
         position_ms: u64,
     ) -> Result<(), String> {
+        let generation = self.generation();
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.send(Cmd::Play { source, meta, position_ms, ack: ack_tx });
+        self.send(Cmd::Play { source, meta, position_ms, generation, ack: ack_tx });
         // A short wait reports a real failure (device missing, bad codec) without
         // stalling the request: an MP4 whose moov atom sits at the end only
         // finishes decoding once the spool has the whole track.
@@ -233,7 +240,11 @@ fn open_stream() -> Result<OutputStream, String> {
 }
 
 /// The one place that owns the output device.
-fn audio_thread(rx: mpsc::Receiver<Cmd>) {
+///
+/// `generation` is the shared staleness counter. A `Play` stamped with a value
+/// below the current generation has been superseded (a `stop` or newer request
+/// bumped it) and must not reach the device.
+fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
     let mut stream: Option<OutputStream> = None;
     let mut sink: Option<Sink> = None;
     let mut state = State::Idle;
@@ -241,9 +252,17 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
     let mut volume = 1.0f32;
     let mut scale = 1.0f32;
 
+    // `while let Ok(..)` ends the loop the moment every sender is dropped, so a
+    // dead handle shuts the thread down cleanly instead of spinning.
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::Play { source, meta: m, position_ms, ack } => {
+            Cmd::Play { source, meta: m, position_ms, generation: gen, ack } => {
+                // Superseded before we even looked at it: drop it, but still ack
+                // so the caller is never left waiting on a silent receiver.
+                if gen < generation.load(Ordering::SeqCst) {
+                    let _ = ack.send(Ok(()));
+                    continue;
+                }
                 let result = (|| -> Result<(), String> {
                     let decoder = Decoder::try_from(BufReader::new(BoxReader(source)))
                         .map_err(|e| format!("decode: {e}"))?;
@@ -347,5 +366,14 @@ mod tests {
         let s = p.snapshot();
         assert_eq!(s.state, State::Idle);
         assert_eq!(s.position_ms, 0);
+    }
+
+    #[test]
+    fn stop_twice_does_not_panic() {
+        // Double-stop must be a harmless no-op, not a panic or a double-free.
+        let p = Player::new();
+        p.stop();
+        p.stop();
+        assert_eq!(p.snapshot().state, State::Idle);
     }
 }

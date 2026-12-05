@@ -17,15 +17,12 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
-des = "0.8"
-ecb = "0.1"
-block-padding = "0.3"
-regex = "1"
 once_cell = "1"
 lru = "0.12"
 bytes = "1"
 futures = "0.3"
 parking_lot = "0.12"
+tower = { version = "0.5", features = ["util"] }
 urlencoding = "2"
 rodio = { version = "0.21", features = ["flac", "wav"] }
 

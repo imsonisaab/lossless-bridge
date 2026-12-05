@@ -204,6 +204,14 @@ impl Library {
     /// index state always yields the same deletions (no HashMap order), and
     /// `keep[0]` is protected: it is the track playing right now.
     pub fn retain_only(&self, keep: &[String]) -> usize {
+        self.retain_only_protected(keep, None)
+    }
+
+    /// Like `retain_only`, but additionally protects the file at `protect`
+    /// from deletion regardless of title matching. This guards the currently
+    /// playing track even when its filename normalises to empty (e.g. "!!!",
+    /// pure punctuation) and the title-based window cannot identify it.
+    pub fn retain_only_protected(&self, keep: &[String], protect: Option<&Path>) -> usize {
         if keep.is_empty() {
             return 0;
         }
@@ -214,6 +222,8 @@ impl Library {
             .map(|k| title_tokens(&normalise(k)))
             .filter(|t| !t.is_empty())
             .collect();
+        // If every keep entry normalises to empty we cannot identify anything
+        // to keep — but we also cannot safely delete. Bail out.
         if window.is_empty() {
             return 0;
         }
@@ -221,6 +231,16 @@ impl Library {
         // keep[0] is the track playing right now. Never droppable, even if its
         // filename normalises to something the rest of the window dislikes.
         let current = window[0].clone();
+        // Stem-identity protection: a title that normalises to empty ("!!!")
+        // cannot be matched by tokens, but its file stem is still an exact,
+        // unique identifier. The caller appends the playing file's stem to
+        // `keep`, so matching stems verbatim protects the current track by
+        // identity rather than by a title that may collapse to nothing.
+        let raw: Vec<&str> = keep
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .collect();
 
         let doomed: Vec<(PathBuf, u64)> = {
             let idx = self.index.read();
@@ -230,7 +250,20 @@ impl Library {
             all.sort_by(|a, b| a.0.cmp(b.0));
             all.into_iter()
                 .filter(|(_, track)| {
-                    let have = title_tokens(&track_stem(&track.path));
+                    // PathBuf protection: the currently-playing file is never
+                    // deleted, even if its title normalises to empty.
+                    if let Some(p) = protect {
+                        if track.path == p {
+                            return false;
+                        }
+                    }
+                    let stem = track_stem(&track.path);
+                    // Stem identity: an exact filename match protects the file
+                    // even when token normalisation collapses the title to "".
+                    if raw.iter().any(|r| r.eq_ignore_ascii_case(&stem)) {
+                        return false;
+                    }
+                    let have = title_tokens(&stem);
                     // keep: this file is one of the window's tracks.
                     if window.iter().any(|w| w == &have) {
                         return false;
@@ -428,7 +461,9 @@ fn has_unasked_version(candidate: &str, want_title: &str) -> bool {
 /// it is kept and the version-token filter can reject it.
 fn strip_suffixes(s: &str) -> String {
     let lower = s.to_lowercase();
-    let mut end = s.len();
+    // Slice the lowercased string, not the original: some chars (e.g. 'ẞ')
+    // change byte length under to_lowercase, which would panic on a stale index.
+    let mut end = lower.len();
     // "(From ...)" / "(feat. ...)" / "(with ...)": drop the whole group.
     if let Some(open) = lower.rfind('(') {
         if let Some(close) = lower.rfind(')') {
@@ -653,6 +688,58 @@ mod tests {
             .lookup("Kesariya (From Brahmastra)", "Arijit Singh")
             .expect("token overlap, not one contiguous substring");
         assert!(track.path.ends_with("01 - Kesariya.flac"));
+    }
+
+    #[test]
+    fn retain_only_with_empty_normalising_current_title_does_not_delete_it() {
+        // A file whose stem is pure punctuation ("!!!") normalises to empty
+        // tokens, so a title-only window cannot see it. The playing file's
+        // stem is appended to `keep` by the caller (server.rs::prune_library),
+        // and stem identity must protect it.
+        let dir = tmp_dir("retain_empty_norm");
+        let current = write_flac(&dir, "!!!.flac", 3600);
+        write_flac(&dir, "Kesariya.flac", 3600);
+        write_flac(&dir, "Old Track.flac", 3600);
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        // keep[0] = "!!!" normalises to empty. Plain retain_only (the real
+        // public path) must still not delete the playing file.
+        let removed = lib.retain_only(&["!!!".to_string(), "Kesariya".to_string()]);
+        assert_eq!(removed, 1, "only the out-of-window file goes");
+        assert!(current.exists(), "current track must survive an empty-normalising title");
+        assert!(lib.index.read().contains_key(&current), "protected file stays in the index");
+        assert!(dir.join("Kesariya.flac").exists(), "windowed track survives");
+        assert!(!dir.join("Old Track.flac").exists(), "out-of-window file is removed");
+
+        // And the explicit PathBuf guard works too.
+        let dir2 = tmp_dir("retain_pb_guard");
+        let f = write_flac(&dir2, "???.flac", 3600);
+        let lib2 = Library::new(vec![dir2.clone()]);
+        lib2.refresh_now();
+        let _ = lib2.retain_only_protected(&["zzz".to_string()], Some(&f));
+        assert!(f.exists(), "PathBuf-protected file is never deleted");
+    }
+
+    #[test]
+    fn lookup_deterministic_with_duplicate_titles() {
+        // Two files in different directories, same normalised title "kesariya".
+        let dir = tmp_dir("dup_titles");
+        write_flac(&dir, "Kesariya.flac", 3600);
+        let sub = dir.join("disc2");
+        std::fs::create_dir_all(&sub).unwrap();
+        write_flac(&sub, "Kesariya.flac", 3600);
+        let lib = Library::new(vec![dir.clone()]);
+        lib.refresh_now();
+
+        // Tie broken by PathBuf sort, not HashMap order: same winner every call.
+        let first = lib.lookup("Kesariya", "").expect("a match").1.path;
+        for _ in 0..25 {
+            let (_, track) = lib.lookup("Kesariya", "").expect("stable");
+            assert_eq!(track.path, first, "lookup must be deterministic across calls");
+        }
+        // Distinct PathBufs => both files indexed, no silent drop.
+        assert!(lib.index.read().len() >= 2);
     }
 
     #[test]

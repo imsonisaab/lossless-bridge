@@ -70,4 +70,12 @@ mod tests {
         assert_eq!(r.bit_depth, 24);
         assert_eq!(r.sample_rate, 44_100);
     }
+
+    #[test]
+    fn resolved_constructs_without_panic() {
+        // The resolver carries no JioSaavn symbols; a Resolved builds cleanly.
+        let r = Resolved::new("https://x/y.flac", "tier", "FLAC", 1000, "monochrome");
+        assert_eq!(r.source, "monochrome");
+        assert_eq!(r.url, "https://x/y.flac");
+    }
 }

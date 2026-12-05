@@ -27,6 +27,13 @@ use std::time::{Duration, Instant};
 /// Enough for the decoder to read a FLAC header and the first frames.
 /// A larger buffer buys nothing: rodio pulls samples as it needs them, and the
 /// file keeps filling behind it.
+///
+/// NOTE: this is a fixed byte count, not a fixed duration. For a 24-bit/96 kHz
+/// FLAC (~550 KB/s) 120_000 bytes is only ~0.2 s of audio, whereas for a
+/// low-bitrate stream it is several seconds. The real "wait until there is
+/// enough to start" gate is the caller's `wait_primed` budget (800 ms in
+/// `server.rs`), which bounds wall-clock time regardless of bitrate; this
+/// constant only sets the byte threshold that budget waits for.
 pub const PRIME_BYTES: u64 = 120_000;
 
 /// A FLAC stream starts with this four-byte marker. Anything else is not a
@@ -53,6 +60,11 @@ pub struct Growing {
     path: PathBuf,
     shared: Arc<(Mutex<Progress>, Condvar)>,
     pos: u64,
+    /// Shared slot holding the writer's join handle. `read()` inspects it so a
+    /// writer that died WITHOUT marking progress `done`/`failed` (e.g. an
+    /// unwinding panic under a non-abort profile) surfaces an error instead of
+    /// blocking at EOF forever. `None` on a failed spool.
+    writer: Option<Arc<Mutex<Option<std::thread::JoinHandle<()>>>>>,
 }
 
 impl Growing {
@@ -97,6 +109,22 @@ impl Read for Growing {
             }
             if p.done {
                 return Ok(0);
+            }
+            // Not done, no more bytes yet. If the writer thread has already
+            // exited WITHOUT marking `done` (it panicked/errored out of band),
+            // no future write can arrive: return an error rather than blocking
+            // at EOF forever.
+            if let Some(slot) = &self.writer {
+                let finished = {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().is_some_and(|h| h.is_finished())
+                };
+                if finished {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "spool writer ended before completion",
+                    ));
+                }
             }
             let _ = cv
                 .wait_timeout(p, Duration::from_millis(200))
@@ -240,6 +268,10 @@ pub fn spool_to_cancel(
     let final_path = path.clone();
     let body = Body::Http { client, url };
     let writer_part = part_path.clone();
+    // Shared slot the reader inspects to detect a writer that died without
+    // marking progress done/failed (see `Growing::read`).
+    let writer_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(None));
 
     // Spawn failure must not abort the process (`panic = "abort"` in release).
     let spawned = std::thread::Builder::new()
@@ -258,11 +290,17 @@ pub fn spool_to_cancel(
                 cancel,
             );
         });
-    if spawned.is_err() {
-        fail(&shared, "spawn".to_string());
-        let _ = std::fs::remove_file(&part_path);
-        return failed_growing(shared, path);
-    }
+    let spawned = match spawned {
+        Ok(handle) => {
+            *writer_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            writer_slot
+        }
+        Err(_) => {
+            fail(&shared, "spawn".to_string());
+            let _ = std::fs::remove_file(&part_path);
+            return failed_growing(shared, path);
+        }
+    };
 
     (
         Growing {
@@ -270,6 +308,7 @@ pub fn spool_to_cancel(
             path,
             shared: Arc::clone(&shared),
             pos: 0,
+            writer: Some(spawned),
         },
         shared,
         part_path,
@@ -311,6 +350,7 @@ fn failed_growing(
             path,
             shared: Arc::clone(&shared),
             pos: 0,
+            writer: None,
         },
         shared,
         returned,
@@ -650,6 +690,130 @@ mod tests {
         f.write_all(b"fLa").unwrap();
         drop(f);
         assert!(!file_has_flac_magic(&short), "a short file must fail");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A writer that dies WITHOUT marking progress done/failed must not leave a
+    /// reader blocked at EOF forever: `read()` has to return an error. We model
+    /// a writer that simply exits (the out-of-band-death case `run_writer` does
+    /// not itself report) after a partial `fLaC` body, then assert the reader
+    /// unblocks with an error rather than hanging.
+    #[test]
+    fn writer_death_unblocks_reader() {
+        let dir = std::env::temp_dir().join(format!("lossless-death-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("d.part");
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        let reader_shared = Arc::clone(&shared);
+
+        // Model the state `spool_to_cancel` hands back: the `.part` file already
+        // exists and BOTH handles are clones of it. The writer writes a few bytes,
+        // bumps `written`, then exits WITHOUT setting `done` or `failed` - a thread
+        // that died out of band. Its JoinHandle is what the reader watches.
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .unwrap();
+        f.write_all(b"fLaC\x00\x00").unwrap();
+        f.flush().unwrap();
+        let (l, cv) = &*shared;
+        l.lock().unwrap().written = 6;
+        cv.notify_all();
+        drop(f);
+
+        let writer = std::thread::spawn(|| {
+            // Already finished from the reader's point of view.
+        });
+
+        let slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Some(writer)));
+
+        let mut growing = Growing {
+            file: Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&part)
+                    .unwrap(),
+            ),
+            path: part.clone(),
+            shared: reader_shared,
+            pos: 0,
+            writer: Some(slot),
+        };
+
+        // Drain the 6 written bytes, then the next read must error (not block).
+        let mut buf = [0u8; 64];
+        let mut got = 0usize;
+        loop {
+            match growing.read(&mut buf) {
+                Ok(0) => panic!("read returned EOF instead of an error after writer death"),
+                Ok(n) => {
+                    got += n;
+                    if got >= 6 {
+                        break;
+                    }
+                }
+                Err(_) => panic!("read errored before draining the written bytes"),
+            }
+        }
+        let err = growing
+            .read(&mut buf)
+            .expect_err("read must error once the writer has died without done");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End to end through `run_writer`: a body that does not start with `fLaC`
+    /// must be rejected - progress marked failed (never done) and the partial
+    /// unlinked - so no non-FLAC body is ever promoted or cached.
+    #[test]
+    fn non_flac_body_rejected_and_unlinked() {
+        let dir = std::env::temp_dir().join(format!("lossless-nonflac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("nf.part");
+        let final_path = dir.join("nf.flac");
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        let writer_shared = Arc::clone(&shared);
+        let part_c = part.clone();
+        let final_c = final_path.clone();
+        let handle = std::thread::spawn(move || {
+            let f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&part_c)
+                .unwrap();
+            run_writer(
+                writer_shared,
+                f,
+                final_c,
+                part_c,
+                // An ID3-tagged MP3 body: not a FLAC stream.
+                Body::Chunks(vec![b"ID3\x04not-a-flac-stream".to_vec()]),
+                1 << 20,
+                None,
+            );
+        });
+        handle.join().unwrap();
+
+        let p = shared.0.lock().unwrap();
+        assert!(p.failed.is_some(), "a non-fLaC body must be marked failed");
+        assert!(!p.done, "a non-fLaC body must never be marked done");
+        drop(p);
+        assert!(!part.exists(), "the rejected partial must be unlinked");
+        assert!(!final_path.exists(), "no playable file may be promoted");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -30,11 +30,20 @@ pub static SOURCES: Lazy<Vec<String>> = Lazy::new(|| {
 });
 
 pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    // A builder failure (TLS backend missing) must not abort the daemon:
+    // panic = "abort" in Cargo.toml, and there is nothing to recover from
+    // here, so fall back to the default client and keep serving.
+    match reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .pool_idle_timeout(std::time::Duration::from_secs(30))
         .build()
-        .expect("reqwest client")
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("http client build failed ({e}); using default");
+            reqwest::Client::new()
+        }
+    }
 }
 
 /// Re-read the mirror list the Python daemon cached in `sources.cache.json`.

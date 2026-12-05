@@ -130,40 +130,49 @@ pub async fn search_with_isrc(
             continue;
         };
 
-        let mut best: Option<(Score, Resolved)> = None;
-
-        for t in items {
-            let Some(id) = t.get("id").and_then(|i| i.as_str()) else {
-                continue;
-            };
-
-            // Unplayable, out of duration, a version token the query did not ask
-            // for, or a non-matching ISRC: not a candidate.
-            let Some(score) = candidate_score(t, &q) else {
-                continue;
-            };
-
-            let stream = format!("{base}/track/{id}");
-            let res = Resolved::new(stream, "Monochrome · FLAC lossless", "FLAC", 1000, "monochrome")
-                .with_depth(score.bit_depth, 44_100);
-
-            let keep = match &best {
-                Some((best_score, _)) => score.better_than(best_score),
-                None => true,
-            };
-            if keep {
-                best = Some((score, res));
-            }
-        }
-
-        if let Some((score, r)) = best {
-            // Nothing resembling the request at all is a miss, not an answer.
-            if score.artist_score + score.title_score > 0.0 {
-                return Some(r);
-            }
+        if let Some(r) = best_from_tracks(items, base, &q) {
+            return Some(r);
         }
     }
     None
+}
+
+/// Rank the search-result items and return the best lossless candidate, or
+/// `None` when nothing resembles the request. Pure so it is testable without a
+/// live mirror: an empty `tracks` array, or one with no usable candidate,
+/// yields `None` rather than a panic.
+fn best_from_tracks(items: &[serde_json::Value], base: &str, q: &Query<'_>) -> Option<Resolved> {
+    let mut best: Option<(Score, Resolved)> = None;
+
+    for t in items {
+        let Some(id) = t.get("id").and_then(|i| i.as_str()) else {
+            continue;
+        };
+
+        // Unplayable, out of duration, a version token the query did not ask
+        // for, or a non-matching ISRC: not a candidate.
+        let Some(score) = candidate_score(t, q) else {
+            continue;
+        };
+
+        let stream = format!("{base}/track/{id}");
+        let res = Resolved::new(stream, "Monochrome · FLAC lossless", "FLAC", 1000, "monochrome")
+            .with_depth(score.bit_depth, 44_100);
+
+        let keep = match &best {
+            Some((best_score, _)) => score.better_than(best_score),
+            None => true,
+        };
+        if keep {
+            best = Some((score, res));
+        }
+    }
+
+    // Nothing resembling the request at all is a miss, not an answer.
+    match best {
+        Some((score, r)) if score.artist_score + score.title_score > 0.0 => Some(r),
+        _ => None,
+    }
 }
 
 /// What the caller asked for, normalised once per resolve.
@@ -553,5 +562,14 @@ mod tests {
         let sa = candidate_score(&a, &qq).unwrap();
         let sb = candidate_score(&b, &qq).unwrap();
         assert!(sa.better_than(&sb));
+    }
+
+    #[test]
+    fn empty_tracks_array_returns_none() {
+        // A well-formed response with no results is a miss, not a panic.
+        let items: Vec<serde_json::Value> = Vec::new();
+        let none = no_allowed();
+        let qq = q("kesariya", 268_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(best_from_tracks(&items, "https://mirror", &qq).is_none());
     }
 }

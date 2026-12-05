@@ -24,10 +24,12 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    if let Err(e) = lock_file.try_lock() {
+    if lock_file.try_lock().is_err() {
         tracing::error!("another lossless-core is already running ({})", lock_path.display());
         std::process::exit(1);
     }
+    // Hold `lock_file` until the process exits: the advisory lock is released
+    // only when this handle is dropped, so it must outlive `serve`.
 
     let port: u16 = std::env::var("LOSSLESS_PORT")
         .ok()
@@ -56,4 +58,28 @@ async fn main() -> anyhow::Result<()> {
     }
 
     lossless_core::server::serve(port).await
+}
+
+#[cfg(test)]
+mod tests {
+    /// A `Resolved` must be constructible with sane defaults and a working
+    /// `with_depth` builder - the core value type the whole resolver returns.
+    #[test]
+    fn resolved_can_be_constructed() {
+        let r = lossless_core::resolver::Resolved::new(
+            "https://tracks.monochrome.st/x.flac",
+            "monochrome",
+            "FLAC",
+            1000,
+            "monochrome",
+        );
+        assert_eq!(r.url, "https://tracks.monochrome.st/x.flac");
+        assert_eq!(r.codec, "FLAC");
+        assert_eq!(r.bit_depth, 0);
+        assert_eq!(r.sample_rate, 0);
+
+        let with_depth = r.with_depth(24, 96_000);
+        assert_eq!(with_depth.bit_depth, 24);
+        assert_eq!(with_depth.sample_rate, 96_000);
+    }
 }
