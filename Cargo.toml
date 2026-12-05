@@ -7,6 +7,9 @@ license = "MIT"
 description = "Native Rust core for the Spotify Lossless Bridge: 4-tier lossless/320k resolver + local audio server"
 
 [dependencies]
+des = "0.8"
+ecb = "0.1"
+regex = "1"
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 reqwest = { version = "0.12", features = ["json", "stream", "gzip", "brotli"] }
@@ -24,7 +27,7 @@ futures = "0.3"
 parking_lot = "0.12"
 tower = { version = "0.5", features = ["util"] }
 urlencoding = "2"
-rodio = { version = "0.21", features = ["flac", "wav"] }
+rodio = { version = "0.21", features = ["flac", "wav", "mp4"] }
 
 [profile.release]
 opt-level = 3

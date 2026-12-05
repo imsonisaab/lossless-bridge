@@ -1,0 +1,198 @@
+//! JioSaavn 320 kbps AAC tier - the last-resort fallback.
+//!
+//! Lossless is preferred everywhere, but when no FLAC exists (or the only FLAC
+//! host serves an error body), the listener would rather hear the track at
+//! 320 kbps than silence. This module is only reached after the lossless path
+//! has failed, and every result it returns is labelled as a fallback so the UI
+//! and the logs never pretend it is lossless.
+
+use base64::Engine;
+use des::cipher::{BlockDecryptMut, KeyInit};
+use des::Des;
+use ecb::Decryptor;
+use once_cell::sync::Lazy;
+use regex::Regex;
+
+use crate::resolver::Resolved;
+
+type DesEcb = Decryptor<Des>;
+
+/// JioSaavn's fixed DES key, hex `3338333436353931`.
+const SAAVN_KEY_HEX: &str = "3338333436353931";
+
+static CONTROL_CHARS: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\x00-\x1f]+$").unwrap());
+static QUALITY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"_(\d+)\.mp4").unwrap());
+
+/// Decrypt a JioSaavn `encrypted_media_url` and promote it to the 320 rung.
+pub fn decrypt_media_url(enc_b64: &str) -> Option<String> {
+    let enc = enc_b64.trim();
+    if enc.is_empty() {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD.decode(enc).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+
+    let key = hex_decode(SAAVN_KEY_HEX)?;
+    let mut cipher = DesEcb::new((&key[..]).into());
+    let mut plain = raw.clone();
+    for chunk in plain.chunks_exact_mut(8) {
+        let block = chunk.try_into().ok()?;
+        cipher.decrypt_block_mut(block);
+    }
+    let pad = *plain.last()? as usize;
+    if pad == 0 || pad > 8 || pad > plain.len() {
+        return None;
+    }
+    plain.truncate(plain.len() - pad);
+
+    let url = String::from_utf8_lossy(&plain);
+    let url = CONTROL_CHARS.replace(&url, "").to_string();
+    let url = QUALITY_RE.replace_all(&url, "_320.mp4").to_string();
+    url.starts_with("http").then_some(url)
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Search JioSaavn and return the closest 320 kbps match.
+pub async fn search_320(
+    client: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    wanted_ms: u32,
+) -> Option<Resolved> {
+    let query = format!("{title} {artist}").trim().to_string();
+    let url = format!(
+        "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q={}",
+        urlencoding::encode(&query)
+    );
+
+    let resp = client
+        .get(&url)
+        .header("User-Agent", crate::USER_AGENT)
+        .timeout(std::time::Duration::from_millis(2500))
+        .send()
+        .await
+        .ok()?;
+    let data: serde_json::Value = resp.json().await.ok()?;
+    let results = data.get("results")?.as_array()?;
+
+    let want_title = normalise(title);
+    let want_artist = normalise(artist);
+    let mut best: Option<(i64, String)> = None;
+
+    for item in results {
+        let more = item.get("more_info")?;
+        let enc = more.get("encrypted_media_url").and_then(|v| v.as_str())?;
+        let Some(stream) = decrypt_media_url(enc) else {
+            continue;
+        };
+
+        let cand_title = normalise(item.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+        let cand_artist = normalise(
+            item.get("more_info")
+                .and_then(|m| m.get("artistMap"))
+                .and_then(|a| a.get("artists"))
+                .and_then(|a| a.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|o| o.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or(""),
+        );
+
+        if !cand_title.contains(&want_title) && !want_title.contains(&cand_title) {
+            continue;
+        }
+
+        let dur_ms: i64 = more
+            .get("duration")
+            .and_then(|d| d.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|secs| (secs * 1000.0) as i64)
+            .unwrap_or(0);
+        let dur_delta = if wanted_ms > 0 && dur_ms > 0 {
+            (dur_ms - wanted_ms as i64).abs()
+        } else {
+            0
+        };
+
+        let artist_bonus = if !want_artist.is_empty() && cand_artist.contains(&want_artist) {
+            1
+        } else {
+            0
+        };
+        let score = artist_bonus * 10_000_000 - dur_delta.min(600_000);
+
+        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, stream));
+        }
+    }
+
+    best.map(|(_, url)| {
+        Resolved::new(
+            url,
+            "JioSaavn · AAC 320 kbps (fallback)",
+            "AAC",
+            320,
+            "jiosaavn-fallback",
+        )
+        .with_depth(0, 44_100)
+    })
+}
+
+fn normalise(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_decodes_to_eight_bytes() {
+        assert_eq!(hex_decode(SAAVN_KEY_HEX).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn rejects_garbage_without_panicking() {
+        assert!(decrypt_media_url("not base64!!").is_none());
+        assert!(decrypt_media_url("").is_none());
+    }
+
+    #[test]
+    fn rewrites_any_rung_to_320() {
+        use des::cipher::BlockEncryptMut;
+        let key = hex_decode(SAAVN_KEY_HEX).unwrap();
+        let mut cipher = ecb::Encryptor::<Des>::new((&key[..]).into());
+        let mut msg = b"https://aac.saavncdn.com/x/y_96.mp4".to_vec();
+        let pad = 8 - (msg.len() % 8);
+        msg.extend(std::iter::repeat(pad as u8).take(pad));
+        for chunk in msg.chunks_exact_mut(8) {
+            let block = chunk.try_into().unwrap();
+            cipher.encrypt_block_mut(block);
+        }
+        let enc = base64::engine::general_purpose::STANDARD.encode(&msg);
+        let out = decrypt_media_url(&enc).expect("decrypt");
+        assert!(out.ends_with("_320.mp4"), "got {out}");
+    }
+
+    #[test]
+    fn normalise_strips_punctuation() {
+        assert_eq!(normalise("Kesariya (From \"Brahmastra\")"), "kesariya from brahmastra");
+    }
+}

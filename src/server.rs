@@ -580,18 +580,53 @@ pub async fn play(
     // A miss here is a hard stop, not a hint: a short error body used to prime
     // anyway and reach rodio, which failed as an MP4 overread and left the
     // player paused. Never start playback without a verified FLAC header.
-    if !crate::stream::Growing::wait_primed_flac(&progress, tmp.as_path(), Duration::from_millis(800)) {
+    if !crate::stream::Growing::wait_primed_flac(&progress, tmp.as_path(), Duration::from_millis(2500)) {
         let err = {
             let p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
             p.failed.clone()
         };
         tracing::warn!("playback: stream priming failed for {title} ({})", err.as_deref().unwrap_or("no fLaC magic"));
         let _ = std::fs::remove_file(&tmp);
+        // Last resort: the listener would rather hear the track at 320 kbps
+        // than silence. Only reached after the lossless path failed.
+        if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
+            tracing::info!("playback: falling back to {} for {title}", fb.tier);
+            let fb_meta = Meta {
+                title: title.clone(),
+                artist: artist.clone(),
+                codec: fb.codec.clone(),
+                tier: fb.tier.clone(),
+                source: fb.source.clone(),
+                bitrate_kbps: fb.bitrate_kbps,
+                duration_ms: duration_ms as u64,
+                bit_depth: 0,
+                sample_rate: 44_100,
+            };
+            let (src, prog, t) = crate::stream::spool_to(st.client.clone(), fb.url.clone(), 256 << 20, std::env::temp_dir().join(format!("lossless-fb-{}.m4a", std::process::id())));
+            if crate::stream::Growing::wait_primed(&prog, Duration::from_millis(2500)) {
+                if st.player.play_source(Box::new(src), fb_meta, position_ms).is_ok() {
+                    let _ = std::fs::remove_file(&t);
+                    return (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "status": "playing",
+                            "tier": fb.tier,
+                            "codec": fb.codec,
+                            "bitrate_kbps": fb.bitrate_kbps,
+                            "source": fb.source,
+                            "play_seq": seq,
+                            "position_ms": position_ms,
+                            "fallback": true,
+                        })),
+                    );
+                }
+            }
+        }
         return (
             StatusCode::BAD_GATEWAY,
             axum::Json(serde_json::json!({
                 "status": "error",
-                "error": err.unwrap_or_else(|| "not a FLAC stream".to_string()),
+                "error": err.unwrap_or_else(|| "no lossless or 320 source".to_string()),
                 "play_seq": seq,
             })),
         );

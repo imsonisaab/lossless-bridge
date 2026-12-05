@@ -11,6 +11,7 @@
 //! file, and the only search provider left is Monochrome.
 
 pub mod harvester;
+pub mod jiosaavn;
 pub mod library;
 pub mod monochrome;
 pub mod player;
