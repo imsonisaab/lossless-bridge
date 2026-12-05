@@ -219,6 +219,19 @@ impl Player {
     }
 }
 
+/// Open the default output, retrying once: a transient CoreAudio failure
+/// (device change, sleep/wake) should not kill playback permanently.
+fn open_stream() -> Result<OutputStream, String> {
+    match OutputStreamBuilder::open_default_stream() {
+        Ok(s) => Ok(s),
+        Err(first) => {
+            tracing::warn!("audio device open failed ({first}), retrying once");
+            OutputStreamBuilder::open_default_stream()
+                .map_err(|e| format!("audio device: {e} (first: {first})"))
+        }
+    }
+}
+
 /// The one place that owns the output device.
 fn audio_thread(rx: mpsc::Receiver<Cmd>) {
     let mut stream: Option<OutputStream> = None;
@@ -234,11 +247,11 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                 let result = (|| -> Result<(), String> {
                     let decoder = Decoder::try_from(BufReader::new(BoxReader(source)))
                         .map_err(|e| format!("decode: {e}"))?;
+                    // Re-open on a dead or missing device: unplugging
+                    // headphones or a CoreAudio change used to leave audio
+                    // dead until the daemon restarted.
                     if stream.is_none() {
-                        stream = Some(
-                            OutputStreamBuilder::open_default_stream()
-                                .map_err(|e| format!("audio device: {e}"))?,
-                        );
+                        stream = Some(open_stream()?);
                     }
                     let handle = stream.as_ref().ok_or("no output stream")?;
                     if let Some(old) = sink.take() {
