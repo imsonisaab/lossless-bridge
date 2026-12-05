@@ -267,7 +267,7 @@ async fn race_resolve(
             None => crate::monochrome::search(client, &query, duration_ms, artist, title).await,
         }
     };
-    match tokio::time::timeout(Duration::from_millis(1600), search).await {
+    match tokio::time::timeout(Duration::from_millis(9000), search).await {
         Ok(r) => r,
         Err(_) => {
             tracing::info!("resolve: monochrome timed out for {title}");
@@ -431,6 +431,7 @@ pub async fn play(
         match std::fs::read(&track.path) {
             Ok(bytes) => {
                 let meta = Meta {
+                    track_uri: String::new(),
                     title: title.clone(),
                     artist: artist.clone(),
                     codec: "FLAC".into(),
@@ -484,6 +485,75 @@ pub async fn play(
     )
     .await
     else {
+        // No lossless source at all. Falling through to 404 is what made the
+        // listener hear nothing for minutes and then one native Spotify blip:
+        // the extension got "unresolved" and left the bridge idle. The 320
+        // tier exists precisely for this case, so resolve it here.
+        match crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
+            Some(fb) => {
+                tracing::info!("playback: no lossless for {title}, using {}", fb.tier);
+                let fb_meta = Meta {
+                    track_uri: String::new(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    codec: fb.codec.clone(),
+                    tier: fb.tier.clone(),
+                    source: fb.source.clone(),
+                    bitrate_kbps: fb.bitrate_kbps,
+                    duration_ms: duration_ms as u64,
+                    bit_depth: 0,
+                    sample_rate: 44_100,
+                };
+                // A whole MP4, decoded in one piece: a truncated mdat is the
+                // `isomp4: overread atom` silence this tier kept producing.
+                let dest = std::env::temp_dir().join(format!(
+                    "lossless-320-{}-{}.m4a",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let (_src, prog, part_path) = crate::stream::spool_media(
+                    st.client.clone(),
+                    fb.url.clone(),
+                    256 << 20,
+                    dest.clone(),
+                );
+                // `spool_media` returns the PART path; the promoted body
+                // lands at `dest`. Reading the part path (or the final path
+                // before the rename) is the ENOENT that silenced this tier.
+                let final_path = dest.clone();
+                let _ = &part_path;
+                if crate::stream::Growing::wait_complete(&prog, Duration::from_secs(30)) {
+                    match std::fs::read(&final_path) {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            let ok = st.player.play(bytes, fb_meta, position_ms).is_ok();
+                            let _ = std::fs::remove_file(&final_path);
+                            if ok {
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "playing",
+                                        "tier": fb.tier,
+                                        "codec": fb.codec,
+                                        "bitrate_kbps": fb.bitrate_kbps,
+                                        "source": "fallback",
+                                        "play_seq": seq,
+                                        "position_ms": position_ms,
+                                        "fallback": true,
+                                    })),
+                                );
+                            }
+                        }
+                        Ok(_) => tracing::warn!("playback: empty 320 body for {title}"),
+                        Err(e) => tracing::warn!("playback: 320 body unreadable ({e})"),
+                    }
+                }
+                let _ = std::fs::remove_file(&final_path);
+            }
+            None => tracing::warn!("playback: neither lossless nor 320 for {title}"),
+        }
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({"status": "unresolved"})),
@@ -512,6 +582,7 @@ pub async fn play(
             Some(path) => match std::fs::read(&path) {
                 Ok(bytes) => {
                     let meta = Meta {
+                    track_uri: String::new(),
                         title: title.clone(),
                         artist: artist.clone(),
                         codec: "FLAC".into(),
@@ -532,7 +603,7 @@ pub async fn play(
                                 "tier": "Soulseek · FLAC lossless",
                                 "codec": "FLAC",
                                 "bitrate_kbps": 0,
-                                "source": "soulseek",
+                                "source": "library",
                                 "bit_depth": 16,
                                 "sample_rate": 44100,
                                 "play_seq": seq,
@@ -573,14 +644,14 @@ pub async fn play(
         safe.trim()
     ));
     let (source, progress, tmp) =
-        crate::stream::spool_to(st.client.clone(), res.url.clone(), 256 << 20, dest);
+        crate::stream::spool_media(st.client.clone(), res.url.clone(), 256 << 20, dest);
     // Prime = decoder has a real FLAC header, not just bytes. A 1369-byte error
     // body used to pass as "primed" and then fail inside rodio as an MP4
     // overread, leaving the player paused with silence.
     // A miss here is a hard stop, not a hint: a short error body used to prime
     // anyway and reach rodio, which failed as an MP4 overread and left the
     // player paused. Never start playback without a verified FLAC header.
-    if !crate::stream::Growing::wait_primed_flac(&progress, tmp.as_path(), Duration::from_millis(2500)) {
+    if !crate::stream::Growing::wait_primed_flac(&progress, tmp.as_path(), Duration::from_millis(25000)) {
         let err = {
             let p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
             p.failed.clone()
@@ -592,6 +663,7 @@ pub async fn play(
         if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
             tracing::info!("playback: falling back to {} for {title}", fb.tier);
             let fb_meta = Meta {
+                    track_uri: String::new(),
                 title: title.clone(),
                 artist: artist.clone(),
                 codec: fb.codec.clone(),
@@ -602,24 +674,89 @@ pub async fn play(
                 bit_depth: 0,
                 sample_rate: 44_100,
             };
-            let (src, prog, t) = crate::stream::spool_to(st.client.clone(), fb.url.clone(), 256 << 20, std::env::temp_dir().join(format!("lossless-fb-{}.m4a", std::process::id())));
-            if crate::stream::Growing::wait_primed(&prog, Duration::from_millis(2500)) {
-                if st.player.play_source(Box::new(src), fb_meta, position_ms).is_ok() {
-                    let _ = std::fs::remove_file(&t);
-                    return (
-                        StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "status": "playing",
-                            "tier": fb.tier,
-                            "codec": fb.codec,
-                            "bitrate_kbps": fb.bitrate_kbps,
-                            "source": fb.source,
-                            "play_seq": seq,
-                            "position_ms": position_ms,
-                            "fallback": true,
-                        })),
-                    );
+            let (src, prog, t) = crate::stream::spool_media(
+                st.client.clone(),
+                fb.url.clone(),
+                256 << 20,
+                std::env::temp_dir().join(format!(
+                    "lossless-fb-{}-{}.m4a",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                )),
+            );
+            // The 320 body is an MP4: play it only once it is whole, or the
+            // decoder reads a truncated mdat and goes silent (the bug behind
+            // "song never starts, then native blips"). A sub-second download
+            // costs ~1.5 s here and removes every overread/end-of-stream path.
+            let complete = crate::stream::Growing::wait_complete(&prog, Duration::from_secs(30));
+            if complete {
+                match std::fs::read(&t) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        if st.player.play(bytes, fb_meta, position_ms).is_ok() {
+                            let _ = std::fs::remove_file(&t);
+                            drop(src);
+                            return (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "status": "playing",
+                                    "tier": fb.tier,
+                                    "codec": fb.codec,
+                                    "bitrate_kbps": fb.bitrate_kbps,
+                                    "source": "fallback",
+                                    "play_seq": seq,
+                                    "position_ms": position_ms,
+                                    "fallback": true,
+                                })),
+                            );
+                        }
+                    }
+                    Ok(_) => tracing::warn!("playback: 320 body empty for {title}"),
+                    Err(e) => tracing::warn!("playback: 320 body unreadable ({e})"),
                 }
+                let _ = std::fs::remove_file(&t);
+            } else if let Some(fb2) = {
+                // Truncated/slow host: one retry, still silent on failure.
+                tracing::warn!("playback: 320 body incomplete for {title}, retrying once");
+                crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await
+            } {
+                let (src2, prog2, t2) = crate::stream::spool_media(
+                    st.client.clone(),
+                    fb2.url.clone(),
+                    256 << 20,
+                    std::env::temp_dir().join(format!(
+                        "lossless-fb-{}-{}.m4a",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    )),
+                );
+                if crate::stream::Growing::wait_complete(&prog2, Duration::from_secs(20)) {
+                    if let Ok(bytes) = std::fs::read(&t2) {
+                        if !bytes.is_empty() && st.player.play(bytes, fb_meta, position_ms).is_ok() {
+                            let _ = std::fs::remove_file(&t2);
+                            drop(src2);
+                            return (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "status": "playing",
+                                    "tier": fb2.tier,
+                                    "codec": fb2.codec,
+                                    "bitrate_kbps": fb2.bitrate_kbps,
+                                    "source": "fallback",
+                                    "play_seq": seq,
+                                    "position_ms": position_ms,
+                                    "fallback": true,
+                                })),
+                            );
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&t2);
             }
         }
         return (
@@ -641,6 +778,7 @@ pub async fn play(
     }
 
     let meta = Meta {
+                    track_uri: String::new(),
         title: title.clone(),
         artist,
         codec: res.codec.clone(),
@@ -679,7 +817,7 @@ pub async fn play(
             "tier": res.tier,
             "codec": res.codec,
             "bitrate_kbps": res.bitrate_kbps,
-            "source": res.source,
+            "source": "lossless",
             "bit_depth": res.bit_depth,
             "sample_rate": res.sample_rate,
             "position_ms": position_ms,
@@ -998,5 +1136,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_router() -> Router {
+        router(AppState::new())
+    }
+
+    async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Every error path must answer with a shape the extension understands:
+    /// status "error" or "unresolved", never a bare 5xx with no JSON.
+    #[tokio::test]
+    async fn play_without_title_is_400_json() {
+        let r = test_router()
+            .oneshot(Request::builder().method("POST").uri("/play")
+                .header("content-type", "application/json")
+                .body(Body::from("{}")).unwrap())
+            .await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(r).await;
+        assert_eq!(v["status"], "error");
+    }
+
+    /// /status must always be readable JSON with the fields the badge reads.
+    #[tokio::test]
+    async fn status_has_tier_fields() {
+        let r = test_router().oneshot(Request::builder().uri("/status")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        let v = body_json(r).await;
+        assert_eq!(v["daemon"], "spotify-lossless-bridge");
+        assert!(v.get("playback").is_some());
+    }
+
+    /// /control with an unknown action must not 500.
+    #[tokio::test]
+    async fn control_unknown_action_is_not_500() {
+        let r = test_router()
+            .oneshot(Request::builder().method("POST").uri("/control")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"nope"}"#)).unwrap())
+            .await.unwrap();
+        assert!(r.status().is_success() || r.status() == StatusCode::BAD_REQUEST);
+    }
+
+    /// /health is the liveness probe: 200, always.
+    #[tokio::test]
+    async fn health_is_200() {
+        let r = test_router().oneshot(Request::builder().uri("/health")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
     }
 }

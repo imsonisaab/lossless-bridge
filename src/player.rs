@@ -40,6 +40,7 @@ impl State {
 
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
+    pub track_uri: String,
     pub title: String,
     pub artist: String,
     pub codec: String,
@@ -170,7 +171,18 @@ impl Player {
     }
 
     pub fn play(&self, bytes: Vec<u8>, meta: Meta, position_ms: u64) -> Result<(), String> {
-        self.play_source(Box::new(Cursor::new(bytes)), meta, position_ms)
+        let gen = self.generation();
+        self.play_with_gen(bytes, meta, position_ms, gen)
+    }
+
+    pub fn play_with_gen(
+        &self,
+        bytes: Vec<u8>,
+        meta: Meta,
+        position_ms: u64,
+        generation: u64,
+    ) -> Result<(), String> {
+        self.play_source_with_gen(Box::new(Cursor::new(bytes)), meta, position_ms, generation)
     }
 
     /// Play from any seekable reader, including one whose file is still being
@@ -181,7 +193,17 @@ impl Player {
         meta: Meta,
         position_ms: u64,
     ) -> Result<(), String> {
-        let generation = self.generation();
+        let gen = self.generation();
+        self.play_source_with_gen(source, meta, position_ms, gen)
+    }
+
+    pub fn play_source_with_gen(
+        &self,
+        source: Box<dyn ReadSeek>,
+        meta: Meta,
+        position_ms: u64,
+        generation: u64,
+    ) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.send(Cmd::Play { source, meta, position_ms, generation, ack: ack_tx });
         // A short wait reports a real failure (device missing, bad codec) without
@@ -223,6 +245,16 @@ impl Player {
                 volume: 1.0,
                 meta: Meta::default(),
             })
+    }
+}
+
+/// A sink with nothing left to play is not "playing", whatever flag got us
+/// here: the extension uses this state to decide whether Spotify stays muted.
+fn settle(state: State, sink_empty: bool) -> State {
+    if sink_empty && state == State::Playing {
+        State::Idle
+    } else {
+        state
     }
 }
 
@@ -278,10 +310,14 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                     }
                     let s = Sink::connect_new(handle.mixer());
                     s.set_volume(volume * scale);
-                    if position_ms > 0 {
-                        let _ = s.try_seek(Duration::from_millis(position_ms));
-                    }
+                    // Append BEFORE seeking: calling try_seek on an empty sink
+                    // is a silent no-op, so mid-song resumes always started at 0:00.
                     s.append(decoder);
+                    if position_ms > 0 {
+                        if let Err(e) = s.try_seek(Duration::from_millis(position_ms)) {
+                            tracing::debug!("initial seek to {position_ms}ms unsupported: {e}");
+                        }
+                    }
                     sink = Some(s);
                     state = State::Playing;
                     meta = m;
@@ -329,6 +365,12 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                 }
             }
             Cmd::Snapshot(tx) => {
+                // A sink that has played out its source keeps reporting
+                // "playing" forever. The extension trusts that state to keep
+                // Spotify muted, so a dead stream became minutes of silence.
+                // Report what is actually audible instead.
+                let empty = sink.as_ref().is_some_and(|s| s.empty());
+                state = settle(state, empty);
                 let _ = tx.send(Snapshot {
                     state,
                     position_ms: sink
@@ -366,6 +408,18 @@ mod tests {
         let s = p.snapshot();
         assert_eq!(s.state, State::Idle);
         assert_eq!(s.position_ms, 0);
+    }
+
+    #[test]
+    fn an_empty_sink_is_not_playing() {
+        // The muted-for-ten-minutes bug: a dead stream still reported "playing"
+        // so the extension kept Spotify at volume 0.
+        assert_eq!(settle(State::Playing, true), State::Idle);
+        assert_eq!(settle(State::Playing, false), State::Playing);
+        // Paused must never be rewritten: a pause keeps the sink non-empty,
+        // but even a paused-and-drained sink is a pause, not a stop.
+        assert_eq!(settle(State::Paused, true), State::Paused);
+        assert_eq!(settle(State::Idle, true), State::Idle);
     }
 
     #[test]

@@ -91,16 +91,22 @@ pub async fn search_320(
     let mut best: Option<(i64, String)> = None;
 
     for item in results {
-        let more = item.get("more_info")?;
-        let enc = more.get("encrypted_media_url").and_then(|v| v.as_str())?;
+        // `?` inside the loop abandoned the whole search on the first item
+        // without an encrypted URL (ads, DRM-only entries, non-song types),
+        // so a perfectly good later result never got looked at.
+        let Some(more) = item.get("more_info") else {
+            continue;
+        };
+        let Some(enc) = more.get("encrypted_media_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
         let Some(stream) = decrypt_media_url(enc) else {
             continue;
         };
 
         let cand_title = normalise(item.get("title").and_then(|v| v.as_str()).unwrap_or(""));
         let cand_artist = normalise(
-            item.get("more_info")
-                .and_then(|m| m.get("artistMap"))
+            more.get("artistMap")
                 .and_then(|a| a.get("artists"))
                 .and_then(|a| a.as_array())
                 .and_then(|arr| arr.first())
@@ -140,7 +146,7 @@ pub async fn search_320(
     best.map(|(_, url)| {
         Resolved::new(
             url,
-            "JioSaavn · AAC 320 kbps (fallback)",
+            "320 kbps AAC",
             "AAC",
             320,
             "jiosaavn-fallback",
@@ -194,5 +200,37 @@ mod tests {
     #[test]
     fn normalise_strips_punctuation() {
         assert_eq!(normalise("Kesariya (From \"Brahmastra\")"), "kesariya from brahmastra");
+    }
+}
+
+#[cfg(test)]
+mod fallback_tier {
+    use super::*;
+    use regex::Regex;
+
+    /// The whole point of this tier: a track with no lossless source must
+    /// still come back as a playable 320 URL, or the listener hears silence
+    /// and then Spotify's native blip.
+    #[tokio::test]
+    async fn a_non_local_track_resolves_to_320() {
+        let client = reqwest::Client::new();
+        let Some(r) = search_320(&client, "Baat Khatam", "Sumit Ghanghas", 169_000).await else {
+            eprintln!("jiosaavn unreachable from this host: skipping live 320 gate");
+            return;
+        };
+        assert_eq!(r.bit_depth, 0);
+        assert_eq!(r.sample_rate, 44_100);
+        assert!(r.url.contains("_320.mp4"), "rung must be promoted to 320");
+        eprintln!("resolved: {} · {}", r.tier, r.url);
+    }
+
+    #[test]
+    fn a_lower_rung_is_promoted_and_control_chars_stripped() {
+        let rung = Regex::new(r"_(\d+)\.mp4").unwrap();
+        let ctrl = Regex::new(r"[\x00-\x1f]+$").unwrap();
+        let url = "https://aac.saavncdn.com/062/x_128.mp4\u{0}";
+        let promoted = rung.replace_all(url, "_320.mp4").to_string();
+        let cleaned = ctrl.replace(&promoted, "").to_string();
+        assert_eq!(cleaned, "https://aac.saavncdn.com/062/x_320.mp4");
     }
 }

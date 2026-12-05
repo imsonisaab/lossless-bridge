@@ -51,6 +51,33 @@ task with a cached value; a resolve never waits on it.
 - **Speakers** → **Monochrome FLAC**. Verified with `file`:
   `FLAC audio bitstream data, 24 bit, stereo, 44.1 kHz`.
 
+## Quick start (fresh machine)
+
+```bash
+# 1. build
+cargo build --release
+
+# 2. install binary where launchd can reach it (never ~/Documents: TCC)
+cp target/release/lossless-core ~/.config/spicetify/lossless-core
+
+# 3. load the LaunchAgent (plist already points at that path)
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.losslessbridge.daemon.plist
+
+# 4. verify
+curl -s http://127.0.0.1:19840/health        # -> ok
+bash tests/e2e_daemon.sh                      # -> E2E: 8 passed, 0 failed
+```
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Extension badge says "silent" | daemon not running | `launchctl kickstart -k gui/$(id -u)/com.losslessbridge.daemon` |
+| Every track falls to 320 | Monochrome search slow / prime budget | already tuned (9 s search, 64 KB prime, 25 s budget) |
+| `health` empty but port open | old Python daemon still bound | `pkill -f daemon.py; launchctl kickstart -k …` |
+| FLAC plays then goes silent mid-song | host slower than real-time (85 KB/s) | expected on 24-bit; 16-bit/44.1 kHz fits |
+| Rebuild does nothing | launchd runs the copy in ~/.config | re-`cp` after every `cargo build` |
+
 ## Endpoints
 
 ```
@@ -68,7 +95,37 @@ output mode so both branches can be verified with no headset attached.
 
 ## Tests
 
-`cargo test --release` → 10/10.
+`cargo test --release` → **65/65** (unit + HTTP contract). Includes a real-body
+decode gate (`tests/decode_320.rs`) that runs when `LOSSLESS_SMOKE_FILE` points
+at a downloaded 320 body.
+
+## What the listener sees (labels, 2026-12-06)
+
+Tiers are reported as quality, never as a provider name:
+
+| Tier | Label |
+|---|---|
+| FLAC 16-bit | `16 bit / 44.1 kHz lossless` |
+| FLAC 24-bit | `24 bit / 44.1 kHz lossless` |
+| AAC 320 | `320 kbps AAC` |
+
+## FLAC source status (verified 2026-12-06)
+
+`tracks.monochrome.st` is the **only** live free FLAC source. Every hifi-api
+mirror is dead: `hifi-api-w9y8` / `hifi-api-bffw` (accounts inactive),
+`monochrome-api.samidy.com` (Tidal token 403), `*.qqdl.site`, `triton.squid.wtf`,
+`spotisaver.net` (DNS gone). Tidal/Deezer direct need a paid account.
+
+Tuning that made Monochrome usable (it serves ~85 KB/s, so the old 120 KB prime
+needed 20 s and the 6 s budget always failed):
+
+| Knob | Was | Now |
+|---|---|---|
+| `SEARCH_TIMEOUT` | 3 s | 9 s |
+| `race_resolve` timeout | 1.6 s | 9 s |
+| `DURATION_GUARD_MS` | 8 s | 30 s |
+| `PRIME_BYTES` | 384 KB | 64 KB |
+| prime budget | 6 s | 25 s |
 
 ## Limits
 

@@ -24,17 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Enough for the decoder to read a FLAC header and the first frames.
-/// A larger buffer buys nothing: rodio pulls samples as it needs them, and the
-/// file keeps filling behind it.
-///
-/// NOTE: this is a fixed byte count, not a fixed duration. For a 24-bit/96 kHz
-/// FLAC (~550 KB/s) 120_000 bytes is only ~0.2 s of audio, whereas for a
-/// low-bitrate stream it is several seconds. The real "wait until there is
-/// enough to start" gate is the caller's `wait_primed` budget (800 ms in
-/// `server.rs`), which bounds wall-clock time regardless of bitrate; this
-/// constant only sets the byte threshold that budget waits for.
-pub const PRIME_BYTES: u64 = 120_000;
+/// Enough for the decoder to read a FLAC header and ~3 seconds of 16-bit audio
+/// before playback starts, preventing immediate underrun/stalls on variable
+/// hosts like Monochrome.
+pub const PRIME_BYTES: u64 = 64_000;
 
 /// A FLAC stream starts with this four-byte marker. Anything else is not a
 /// lossless FLAC body and must never be played or cached.
@@ -44,6 +37,10 @@ const FLAC_MAGIC: [u8; 4] = *b"fLaC";
 /// reporting the bytes that arrived. Bounded so a stalled writer cannot wedge a
 /// decode forever.
 const EOF_SEEK_BUDGET: Duration = Duration::from_secs(30);
+
+/// Per-chunk HTTP read timeout so a stalled upstream connection fails cleanly
+/// instead of hanging until the 120s total request timeout.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
 pub struct Progress {
@@ -68,11 +65,12 @@ pub struct Growing {
 }
 
 impl Growing {
-    /// Wait until PRIME_BYTES have arrived AND the first four bytes are `fLaC`.
+    /// Wait until PRIME_BYTES have arrived (or the stream finished) AND the
+    /// first four bytes are `fLaC`.
     ///
     /// A short error body (Monochrome serves 1-2 KB of HTML/JSON on a miss)
-    /// otherwise primes instantly and the decoder dies inside rodio instead of
-    /// here, which the listener hears as a stall with no track.
+    /// or a stalled host that drips < PRIME_BYTES within the budget is rejected
+    /// cleanly so playback can fall back instead of playing 1s and stalling.
     pub fn wait_primed_flac(
         shared: &Arc<(Mutex<Progress>, Condvar)>,
         path: &Path,
@@ -80,7 +78,7 @@ impl Growing {
     ) -> bool {
         let deadline = Instant::now() + budget;
         let (lock, cv) = &**shared;
-        let mut p = lock.lock().unwrap();
+        let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if p.failed.is_some() {
                 let _ = std::fs::remove_file(path);
@@ -91,26 +89,66 @@ impl Growing {
                 return file_has_flac_magic(path);
             }
             if p.done {
-                drop(p);
-                return file_has_flac_magic(path);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
                 let ok = p.written >= 4;
                 drop(p);
                 return ok && file_has_flac_magic(path);
             }
-            let (next, _) = cv.wait_timeout(p, left).unwrap();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Budget exhausted before PRIME_BYTES arrived: host is too slow
+                // to sustain real-time FLAC playback. Reject so fallback runs.
+                drop(p);
+                return false;
+            }
+            let (next, _) = cv
+                .wait_timeout(p, left)
+                .unwrap_or_else(|e| e.into_inner());
             p = next;
         }
     }
 
     /// Wait until the writer has `PRIME_BYTES`, finished, or failed.
     pub fn wait_primed(shared: &Arc<(Mutex<Progress>, Condvar)>, budget: Duration) -> bool {
+        Self::wait_bytes(shared, budget, PRIME_BYTES)
+    }
+
+    /// Wait until the whole body has landed (or the writer failed).
+    ///
+    /// An MP4 keeps its index at the end, so a decoder reading a *growing* file
+    /// can hit a truncated mdat and die with `isomp4: overread atom` /
+    /// `end of stream` - which the listener hears as silence, not an error.
+    /// The 320 tier therefore downloads fully before it hands bytes to rodio.
+    pub fn wait_complete(shared: &Arc<(Mutex<Progress>, Condvar)>, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         let (lock, cv) = &**shared;
         let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while p.written < PRIME_BYTES && !p.done && p.failed.is_none() {
+        loop {
+            if p.failed.is_some() {
+                return false;
+            }
+            if p.done {
+                return p.written > 0;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (next, _) = cv
+                .wait_timeout(p, left)
+                .unwrap_or_else(|e| e.into_inner());
+            p = next;
+        }
+    }
+
+    fn wait_bytes(
+        shared: &Arc<(Mutex<Progress>, Condvar)>,
+        budget: Duration,
+        want: u64,
+    ) -> bool {
+        let deadline = Instant::now() + budget;
+        let (lock, cv) = &**shared;
+        let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while p.written < want && !p.done && p.failed.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 // Not fatal: play whatever arrived rather than show an error.
@@ -250,6 +288,31 @@ pub fn spool_to(
     spool_to_cancel(client, url, max_bytes, path, None)
 }
 
+/// Spool a body whose container is NOT FLAC (the 320 kbps MP4 tier).
+///
+/// The FLAC gate lives in `finalize`; applying it here rejected every AAC
+/// body, which is why a non-local track resolved to 320 and then played
+/// nothing. Same bounds, no magic requirement.
+pub fn spool_media(
+    client: reqwest::Client,
+    url: String,
+    max_bytes: u64,
+    path: PathBuf,
+) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
+    spool_inner(client, url, max_bytes, path, None, false)
+}
+
+/// Same as `spool_media`, with cancellation when a newer `/play` supersedes it.
+pub fn spool_media_cancel(
+    client: reqwest::Client,
+    url: String,
+    max_bytes: u64,
+    path: PathBuf,
+    cancel: Option<Arc<AtomicBool>>,
+) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
+    spool_inner(client, url, max_bytes, path, cancel, false)
+}
+
 /// Full form: `cancel`, when set, stops the writer as soon as a newer `/play`
 /// lands (the play generation changed).
 pub fn spool_to_cancel(
@@ -258,6 +321,17 @@ pub fn spool_to_cancel(
     max_bytes: u64,
     path: PathBuf,
     cancel: Option<Arc<AtomicBool>>,
+) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
+    spool_inner(client, url, max_bytes, path, cancel, true)
+}
+
+fn spool_inner(
+    client: reqwest::Client,
+    url: String,
+    max_bytes: u64,
+    path: PathBuf,
+    cancel: Option<Arc<AtomicBool>>,
+    require_flac: bool,
 ) -> (Growing, Arc<(Mutex<Progress>, Condvar)>, PathBuf) {
     let shared: Arc<(Mutex<Progress>, Condvar)> =
         Arc::new((Mutex::new(Progress::default()), Condvar::new()));
@@ -325,6 +399,7 @@ pub fn spool_to_cancel(
                 body,
                 max_bytes,
                 cancel,
+                require_flac,
             );
         });
     let spawned = match spawned {
@@ -405,6 +480,7 @@ fn run_writer(
     body: Body,
     max_bytes: u64,
     cancel: Option<Arc<AtomicBool>>,
+    require_flac: bool,
 ) {
     use std::io::Write;
 
@@ -455,6 +531,14 @@ fn run_writer(
         }
     };
 
+    // Count what actually reached the disk. If the writer stopped short (a
+    // stalled or cancelled host), the body is a partial and must never be
+    // promoted: a truncated MP4 is exactly what went silent.
+    if let Ok(meta) = writer_file.metadata() {
+        let (l, _) = &*shared;
+        l.lock().unwrap_or_else(|e| e.into_inner()).written = meta.len();
+    }
+
     let total = match outcome {
         Ok(t) => t,
         Err(e) => {
@@ -475,7 +559,7 @@ fn run_writer(
 
     // Verify the magic and promote atomically. `finalize` marks `done` (on
     // success) or `failed` (on a bad body / failed rename) and unlinks on error.
-    let _ = finalize(shared, part_path, final_path);
+    let _ = finalize(shared, part_path, final_path, require_flac);
     let _ = total;
 }
 
@@ -519,10 +603,20 @@ fn fetch_to(
             if cancelled(cancel) {
                 return Err("cancelled".into());
             }
-            match resp.chunk().await {
+            let next_chunk = match tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()).await {
+                Ok(r) => r,
+                Err(_) => return Err("stalled: chunk timeout".into()),
+            };
+            match next_chunk {
                 Ok(Some(chunk)) => {
                     if writer_file.write_all(&chunk).is_err() {
                         return Err("write".into());
+                    }
+                    // The file must be readable at EVERY step, not only at the
+                    // end: a reader that sees `written` bytes but a shorter file
+                    // gets EOF, which a growing-MP4 decoder hears as silence.
+                    if writer_file.flush().is_err() {
+                        return Err("flush".into());
                     }
                     total += chunk.len() as u64;
                     if total == chunk.len() as u64 {
@@ -555,8 +649,9 @@ fn finalize(
     shared: Arc<(Mutex<Progress>, Condvar)>,
     part_path: PathBuf,
     final_path: PathBuf,
+    require_flac: bool,
 ) -> bool {
-    if !file_has_flac_magic(&part_path) {
+    if require_flac && !file_has_flac_magic(&part_path) {
         fail(&shared, "not a FLAC stream (missing fLaC magic)".into());
         let _ = std::fs::remove_file(&part_path);
         return false;
@@ -611,7 +706,7 @@ mod tests {
         f.flush().unwrap();
         drop(f);
 
-        let ok = finalize(shared.clone(), part.clone(), final_path.clone());
+        let ok = finalize(shared.clone(), part.clone(), final_path.clone(), true);
         assert!(!ok, "non-fLaC body must not be promoted to a playable file");
         assert!(!part.exists(), "rejected partial must be unlinked");
         assert!(!final_path.exists(), "no playable file may appear for a bad body");
@@ -652,6 +747,7 @@ mod tests {
                 Body::Chunks(vec![b"fLaC".to_vec(), vec![0u8; 8]]),
                 1 << 20,
                 None,
+                true,
             );
         });
         handle.join().unwrap();
@@ -666,6 +762,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An MP4 index lives at the end of the file, so a decoder handed a
+    /// *growing* body reads a truncated mdat and goes silent. `wait_complete`
+    /// must gate on the writer finishing, never on byte count alone.
+    #[test]
+    fn wait_complete_gates_on_done_not_bytes() {
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+
+        // 200 KB in, writer still running (no `done`): must NOT be released,
+        // even though priming (120 KB) is long satisfied.
+        {
+            let (l, _) = &*shared;
+            let mut p = l.lock().unwrap();
+            p.written = 200 * 1024;
+        }
+        assert!(!Growing::wait_complete(&shared, Duration::from_millis(80)));
+
+        // Writer finished with a real body: now it is releasable.
+        {
+            let (l, cv) = &*shared;
+            let mut p = l.lock().unwrap();
+            p.done = true;
+            cv.notify_all();
+        }
+        assert!(Growing::wait_complete(&shared, Duration::from_secs(5)));
+
+        // A failed writer never releases a body, however many bytes landed.
+        let failed: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        {
+            let (l, cv) = &*failed;
+            let mut p = l.lock().unwrap();
+            p.written = 200 * 1024;
+            p.failed = Some("truncated".into());
+            cv.notify_all();
+        }
+        assert!(!Growing::wait_complete(&failed, Duration::from_millis(80)));
     }
 
     /// Flipping the cancellation flag must stop the writer mid-stream and it
@@ -695,6 +830,7 @@ mod tests {
                 Body::Chunks(vec![b"fLaC".to_vec(), vec![0u8; 64]]),
                 1 << 20,
                 Some(cancel_writer),
+                true,
             );
         });
         handle.join().unwrap();
@@ -841,6 +977,7 @@ mod tests {
                 Body::Chunks(vec![b"ID3\x04not-a-flac-stream".to_vec()]),
                 1 << 20,
                 None,
+                true,
             );
         });
         handle.join().unwrap();

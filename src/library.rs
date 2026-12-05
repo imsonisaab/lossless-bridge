@@ -39,6 +39,13 @@ const VERSION_TOKENS: &[&str] = &[
     "tribute",
     "orchestral",
     "8d",
+    "dialogue",
+    "dialog",
+    "scene",
+    "skit",
+    "interview",
+    "commentary",
+    "ringtone",
 ];
 
 /// A file whose mtime is this recent is still being written by a Soulseek
@@ -514,39 +521,65 @@ fn token_overlap(candidate: &str, want: &[String]) -> bool {
 }
 
 /// Score a candidate against the query. Higher is better; `None` means no
-/// match. Exact normalised-title equality beats a substring, so "Tum Hi Ho"
-/// always outranks "Tum Hi Ho (Reprise)".
+/// match. Exact normalised-title equality beats a substring, and files with a
+/// conflicting artist prefix or wildly extra title words (e.g. "52. Dilip Kumar
+/// - Ek Padosan Peechhe Pad Gayi.flac" for "Padosan" by "UK Haryanvi") are
+/// rejected outright.
 fn score(track: &LocalTrack, want_title: &str, want_artist: &str) -> Option<u32> {
     let want = title_tokens(want_title);
-    // Score the file's own stem, not the index key (which also carries the
-    // album folder), so "Kesariya" is judged on the file name alone.
-    let have = title_tokens(&track_stem(&track.path));
+    if want.is_empty() {
+        return None;
+    }
+    let raw_stem = track_stem(&track.path);
+    // Split "Artist - Title" when present (ignoring leading track numbers like
+    // "01 - Kesariya" where the left side is purely numeric).
+    let (prefix_artist, title_part) = match raw_stem.rsplit_once(" - ") {
+        Some((left, right)) => {
+            let left_non_num = left.trim_start_matches(|c: char| c.is_ascii_digit() || " ._-".contains(c));
+            if left_non_num.is_empty() {
+                (None, right)
+            } else {
+                (Some(left_non_num), right)
+            }
+        }
+        None => (None, raw_stem.as_str()),
+    };
 
-    // Every word of the query must appear in the file name: token overlap, not
-    // one contiguous substring, so "Kesariya (From Brahmastra)" still finds a
-    // peer file called "01 - Kesariya.flac".
-    if !token_overlap(&have.join(" "), &want) {
+    let have_title = title_tokens(title_part);
+    if !token_overlap(&have_title.join(" "), &want) {
         return None;
     }
 
-    // Exact normalised-title equality is the strongest signal: it outranks any
-    // file whose title merely contains those words among others ("Reprise").
-    let title_score = if have == want {
-        100_000
-    } else {
-        50_000 // extra tokens: album numbering, "feat. X", parentheticals
-    };
+    // Reject wildly longer unrelated titles (e.g. "ek padosan peechhe pad gayi"
+    // for "padosan").
+    if have_title.len() > want.len() + 2 {
+        return None;
+    }
 
-    // The artist is a bonus, never a veto: some peers ship no artist in the
-    // name, and a disk hit is still better than any network tier.
-    let artist_score = if want_artist.is_empty() {
-        0
-    } else if title_tokens(want_artist).iter().all(|t| have.contains(t)) {
-        10_000
-    } else {
-        0
-    };
+    let path_norm = normalise(&track.path.to_string_lossy());
+    let path_tokens = tokens(&path_norm);
+    let want_artist_tokens: Vec<String> = tokens(want_artist)
+        .into_iter()
+        .filter(|t| t.len() >= 2 && !["the", "and", "feat", "ft", "with"].contains(&t.as_str()))
+        .collect();
+    let artist_hit = !want_artist_tokens.is_empty()
+        && want_artist_tokens.iter().any(|t| path_tokens.contains(t));
 
+    // If the file explicitly names an artist on the left of ` - `, and Spotify
+    // gave an artist, they MUST agree. This stops another artist's same-title
+    // track from ever hijacking playback.
+    if prefix_artist.is_some() && !want_artist_tokens.is_empty() && !artist_hit {
+        return None;
+    }
+
+    // If there are extra words in the title beyond exact match and Spotify gave
+    // an artist, require artist agreement.
+    if have_title != want && !want_artist_tokens.is_empty() && !artist_hit {
+        return None;
+    }
+
+    let title_score = if have_title == want { 100_000 } else { 50_000 };
+    let artist_score = if artist_hit { 10_000 } else { 0 };
     Some(title_score + artist_score)
 }
 

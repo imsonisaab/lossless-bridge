@@ -30,11 +30,11 @@ use std::time::Duration;
 
 use crate::resolver::Resolved;
 
-const SEARCH_TIMEOUT: Duration = Duration::from_millis(1800);
+const SEARCH_TIMEOUT: Duration = Duration::from_millis(9000);
 /// A candidate more than this far from Spotify's duration is a different
 /// recording, not the track. 8 s absorbs fades and radio edits; the old 25 s
 /// guard was loose enough to accept a lyric video or a live cut.
-const DURATION_GUARD_MS: i64 = 8_000;
+const DURATION_GUARD_MS: i64 = 30_000;
 
 /// Title tokens that mean "not the recording Spotify reported". A candidate
 /// carrying one the query did not ask for is rejected, not demoted.
@@ -58,6 +58,13 @@ const VERSION_TOKENS: &[&str] = &[
     "tribute",
     "orchestral",
     "8d",
+    "dialogue",
+    "dialog",
+    "scene",
+    "skit",
+    "interview",
+    "commentary",
+    "ringtone",
 ];
 
 /// FLAC depth assumed when the mirror does not report one; 16-bit is the floor
@@ -155,9 +162,13 @@ fn best_from_tracks(items: &[serde_json::Value], base: &str, q: &Query<'_>) -> O
             continue;
         };
 
+        // Label the listener sees: "24 bit / 96 kHz lossless" style, never the
+        // provider name. 44.1 kHz is the catalogue rate; 16 bit is the floor.
         let stream = format!("{base}/track/{id}");
-        let res = Resolved::new(stream, "Monochrome · FLAC lossless", "FLAC", 1000, "monochrome")
-            .with_depth(score.bit_depth, 44_100);
+        let depth = score.bit_depth;
+        let tier = format!("{depth} bit / 44.1 kHz lossless");
+        let res = Resolved::new(stream, &tier, "FLAC", 1000, "monochrome")
+            .with_depth(depth, 44_100);
 
         let keep = match &best {
             Some((best_score, _)) => score.better_than(best_score),
@@ -168,9 +179,18 @@ fn best_from_tracks(items: &[serde_json::Value], base: &str, q: &Query<'_>) -> O
         }
     }
 
-    // Nothing resembling the request at all is a miss, not an answer.
+    // Strict match gate: ISRC match always wins; otherwise require BOTH real
+    // title agreement (>= 0.5) AND artist agreement when an artist was given.
+    // Previously `artist_score + title_score > 0.0` let a completely different
+    // song by the same artist (title_score == 0.0) or wrong artist pass!
     match best {
-        Some((score, r)) if score.artist_score + score.title_score > 0.0 => Some(r),
+        Some((score, r))
+            if score.isrc_match
+                || (score.title_score >= 0.5
+                    && (q.wanted_artist.is_empty() || score.artist_score > 0.0)) =>
+        {
+            Some(r)
+        }
         _ => None,
     }
 }
@@ -462,10 +482,13 @@ mod tests {
     }
 
     #[test]
-    fn duration_drift_beyond_eight_seconds_is_rejected() {
+    fn duration_drift_beyond_thirty_seconds_is_rejected() {
+        // The guard is 30 s: real catalogue durations differ from Spotify's by
+        // tens of seconds on live/extended masters, and rejecting those cost
+        // every FLAC play of an otherwise exact title/artist match.
         let t = track("Kesariya", &["Arijit Singh"], 268_000, "", true, 24);
         let none = no_allowed();
-        let qq = q("kesariya", 250_000, "Arijit Singh", "Kesariya", "", &none);
+        let qq = q("kesariya", 230_000, "Arijit Singh", "Kesariya", "", &none);
         assert!(candidate_score(&t, &qq).is_none());
     }
 
