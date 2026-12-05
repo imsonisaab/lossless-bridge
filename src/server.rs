@@ -574,14 +574,27 @@ pub async fn play(
     ));
     let (source, progress, tmp) =
         crate::stream::spool_to(st.client.clone(), res.url.clone(), 256 << 20, dest);
-    if !crate::stream::Growing::wait_primed(&progress, Duration::from_millis(800)) {
-        let p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = &p.failed {
-            return (
-                StatusCode::BAD_GATEWAY,
-                axum::Json(serde_json::json!({"status": "error", "error": err})),
-            );
-        }
+    // Prime = decoder has a real FLAC header, not just bytes. A 1369-byte error
+    // body used to pass as "primed" and then fail inside rodio as an MP4
+    // overread, leaving the player paused with silence.
+    // A miss here is a hard stop, not a hint: a short error body used to prime
+    // anyway and reach rodio, which failed as an MP4 overread and left the
+    // player paused. Never start playback without a verified FLAC header.
+    if !crate::stream::Growing::wait_primed_flac(&progress, tmp.as_path(), Duration::from_millis(800)) {
+        let err = {
+            let p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
+            p.failed.clone()
+        };
+        tracing::warn!("playback: stream priming failed for {title} ({})", err.as_deref().unwrap_or("no fLaC magic"));
+        let _ = std::fs::remove_file(&tmp);
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({
+                "status": "error",
+                "error": err.unwrap_or_else(|| "not a FLAC stream".to_string()),
+                "play_seq": seq,
+            })),
+        );
     }
 
     // A newer play landed while this one downloaded.

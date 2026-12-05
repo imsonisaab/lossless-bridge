@@ -68,6 +68,43 @@ pub struct Growing {
 }
 
 impl Growing {
+    /// Wait until PRIME_BYTES have arrived AND the first four bytes are `fLaC`.
+    ///
+    /// A short error body (Monochrome serves 1-2 KB of HTML/JSON on a miss)
+    /// otherwise primes instantly and the decoder dies inside rodio instead of
+    /// here, which the listener hears as a stall with no track.
+    pub fn wait_primed_flac(
+        shared: &Arc<(Mutex<Progress>, Condvar)>,
+        path: &Path,
+        budget: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + budget;
+        let (lock, cv) = &**shared;
+        let mut p = lock.lock().unwrap();
+        loop {
+            if p.failed.is_some() {
+                let _ = std::fs::remove_file(path);
+                return false;
+            }
+            if p.written >= PRIME_BYTES {
+                drop(p);
+                return file_has_flac_magic(path);
+            }
+            if p.done {
+                drop(p);
+                return file_has_flac_magic(path);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let ok = p.written >= 4;
+                drop(p);
+                return ok && file_has_flac_magic(path);
+            }
+            let (next, _) = cv.wait_timeout(p, left).unwrap();
+            p = next;
+        }
+    }
+
     /// Wait until the writer has `PRIME_BYTES`, finished, or failed.
     pub fn wait_primed(shared: &Arc<(Mutex<Progress>, Condvar)>, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
