@@ -1212,3 +1212,36 @@ mod contract_tests {
         assert_eq!(r.status(), StatusCode::OK);
     }
 }
+
+#[cfg(test)]
+mod resolve_contract_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn test_router() -> Router {
+        router(AppState::new())
+    }
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    /// The resolve response must not leak provider identity: no provider URL,
+    /// no provider source name, no "HI-RES" marketing prefix.
+    #[tokio::test]
+    async fn resolve_never_leaks_provider_identity() {
+        let r = test_router()
+            .oneshot(Request::builder()
+                .uri("/resolve?title=Panga&artist=Diljit&duration_ms=282000")
+                .body(Body::empty()).unwrap())
+            .await.unwrap();
+        let body = body_text(r).await;
+        assert!(!body.contains("monochrome"), "provider name leaked: {body}");
+        assert!(!body.contains("tracks.monochrome.st"), "provider URL leaked");
+        assert!(!body.contains("HI-RES"), "marketing prefix leaked");
+        assert!(!body.contains("jiosaavn"), "fallback provider leaked");
+    }
+}
