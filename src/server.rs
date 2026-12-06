@@ -408,15 +408,61 @@ fn looks_like_audio(bytes: &[u8]) -> bool {
     if bytes.len() < 12 {
         return false;
     }
-    bytes.starts_with(b"fLaC")
+    if bytes.starts_with(b"fLaC")
         || bytes.starts_with(b"ID3")
         || bytes.starts_with(&[0xff, 0xfb])
         || bytes.starts_with(&[0xff, 0xf3])
         || bytes.starts_with(&[0xff, 0xf2])
-        // ISO-BMFF: a 4-byte size then "ftyp" at offset 4.
-        || &bytes[4..8] == b"ftyp"
         || bytes.starts_with(b"OggS")
         || (bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WAVE")
+    {
+        return true;
+    }
+    // ISO-BMFF (MP4/M4A): a 4-byte box size then a four-character box type.
+    // `ftyp` is normally the first box, but `free`/`wide`/`uuid` may precede
+    // it, so walk the first few boxes instead of trusting offset 4 alone.
+    let mut at = 0usize;
+    for _ in 0..4 {
+        if at + 8 > bytes.len() {
+            break;
+        }
+        let size = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        match kind {
+            b"ftyp" | b"moov" | b"mdat" | b"styp" | b"moof" | b"meta" => return true,
+            // Container boxes that may legally precede the audio boxes.
+            b"free" | b"wide" | b"skip" | b"uuid" => {}
+            _ => return false,
+        }
+        if size < 8 {
+            break;
+        }
+        at += size;
+    }
+    false
+}
+
+/// What a fallback `play` attempt means for the request.
+///
+/// `play_with_gen` returns `LOADING` when the audio thread has not acked in
+/// 900 ms - the play is still in flight, not a miss - and `SUPERSEDED` when a
+/// newer /play owns the deck. Treating either as failure deleted a perfectly
+/// good 320 body and answered "neither lossless nor 320".
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackPlay {
+    Started,
+    Loading,
+    Superseded,
+    Failed(String),
+}
+
+fn classify_fallback_play(result: Result<(), String>) -> FallbackPlay {
+    match result {
+        Ok(()) => FallbackPlay::Started,
+        Err(e) if e == crate::player::LOADING => FallbackPlay::Loading,
+        Err(e) if e == crate::player::SUPERSEDED => FallbackPlay::Superseded,
+        Err(e) => FallbackPlay::Failed(e),
+    }
 }
 
 /// Titles the host has confirmed it cannot serve losslessly, with the time we
@@ -1382,23 +1428,57 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
+                        let outcome = classify_fallback_play(st.player.play_with_gen(
+                            bytes,
+                            fb_meta,
+                            position_ms,
+                            play_generation,
+                        ));
                         let _ = std::fs::remove_file(&fb_dest);
-                        if ok {
-                            tracing::info!("playback: falling back to {} for {title}", fb.quality_label());
-                            return (
-                                StatusCode::OK,
-                                axum::Json(serde_json::json!({
-                                    "status": "playing",
-                                    "tier": fb.quality_label(),
-                                    "codec": fb.codec,
-                                    "bitrate_kbps": fb.bitrate_kbps,
-                                    "source": "fallback",
-                                    "play_seq": seq,
-                                    "position_ms": position_ms,
-                                    "fallback": true,
-                                })),
-                            );
+                        match outcome {
+                            FallbackPlay::Started => {
+                                tracing::info!("playback: falling back to {} for {title}", fb.quality_label());
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "playing",
+                                        "tier": fb.quality_label(),
+                                        "codec": fb.codec,
+                                        "bitrate_kbps": fb.bitrate_kbps,
+                                        "source": "fallback",
+                                        "play_seq": seq,
+                                        "position_ms": position_ms,
+                                        "fallback": true,
+                                    })),
+                                );
+                            }
+                            FallbackPlay::Loading => {
+                                // The audio thread has not acked yet: the 320
+                                // play is in flight. Do NOT retry or delete it
+                                // as a miss - that turned a good body into
+                                // "neither lossless nor 320".
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "loading",
+                                        "play_seq": seq,
+                                        "position_ms": position_ms,
+                                        "fallback": true,
+                                    })),
+                                );
+                            }
+                            FallbackPlay::Superseded => {
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "superseded",
+                                        "play_seq": seq,
+                                    })),
+                                );
+                            }
+                            FallbackPlay::Failed(e) => {
+                                tracing::warn!("playback: 320 play failed for {title} ({e})");
+                            }
                         }
                     }
                 }
@@ -1443,26 +1523,53 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let ok = st
-                            .player
-                            .play_with_gen(bytes, fb_meta, position_ms, play_generation)
-                            .is_ok();
+                        let outcome = classify_fallback_play(st.player.play_with_gen(
+                            bytes,
+                            fb_meta,
+                            position_ms,
+                            play_generation,
+                        ));
                         let _ = std::fs::remove_file(&dest2);
-                        if ok {
-                            tracing::info!("playback: late 320 save for {title} ({})", fb.quality_label());
-                            return (
-                                StatusCode::OK,
-                                axum::Json(serde_json::json!({
-                                    "status": "playing",
-                                    "tier": fb.quality_label(),
-                                    "codec": fb.codec,
-                                    "bitrate_kbps": fb.bitrate_kbps,
-                                    "source": "fallback",
-                                    "play_seq": seq,
-                                    "position_ms": position_ms,
-                                    "fallback": true,
-                                })),
-                            );
+                        match outcome {
+                            FallbackPlay::Started => {
+                                tracing::info!("playback: late 320 save for {title} ({})", fb.quality_label());
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "playing",
+                                        "tier": fb.quality_label(),
+                                        "codec": fb.codec,
+                                        "bitrate_kbps": fb.bitrate_kbps,
+                                        "source": "fallback",
+                                        "play_seq": seq,
+                                        "position_ms": position_ms,
+                                        "fallback": true,
+                                    })),
+                                );
+                            }
+                            FallbackPlay::Loading => {
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "loading",
+                                        "play_seq": seq,
+                                        "position_ms": position_ms,
+                                        "fallback": true,
+                                    })),
+                                );
+                            }
+                            FallbackPlay::Superseded => {
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "status": "superseded",
+                                        "play_seq": seq,
+                                    })),
+                                );
+                            }
+                            FallbackPlay::Failed(e) => {
+                                tracing::warn!("playback: late 320 play failed for {title} ({e})");
+                            }
                         }
                     } else {
                         tracing::warn!("playback: late 320 body for {title} was not audio");

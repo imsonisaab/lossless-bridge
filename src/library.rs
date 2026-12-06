@@ -989,8 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_deterministic_with_duplicate_titles() {
-        // Two files in different directories, same normalised title "kesariya".
+    fn lookup_deterministic_with_duplicate_titles() {        // Two files in different directories, same normalised title "kesariya".
         let dir = tmp_dir("dup_titles");
         write_flac(&dir, "Kesariya.flac", 3600);
         let sub = dir.join("disc2");
