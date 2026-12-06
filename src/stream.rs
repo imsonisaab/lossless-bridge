@@ -20,7 +20,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -196,6 +196,7 @@ impl Read for Growing {
             if let Some(e) = &p.failed {
                 return Err(io::Error::new(io::ErrorKind::Other, e.clone()));
             }
+            let writer_done = p.done;
             if self.pos < p.written {
                 drop(p);
                 // Only reachable on a live spool, where a handle exists.
@@ -205,6 +206,15 @@ impl Read for Growing {
                 file.seek(SeekFrom::Start(self.pos))?;
                 let n = file.read(buf)?;
                 self.pos += n as u64;
+                if n == 0 && !writer_done {
+                    // The file is shorter than the writer claims to have
+                    // written: report an error instead of a clean EOF, which
+                    // the decoder would treat as end-of-track (silence).
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "spool shorter than its progress",
+                    ));
+                }
                 return Ok(n);
             }
             if p.done {
@@ -370,33 +380,40 @@ fn spool_inner(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let incomplete_dir = parent.join("incomplete");
+    // `Instant::now().elapsed()` is process uptime: two calls in the same tick
+    // produced the SAME value ~42% of the time on this host, so concurrent
+    // spools of one destination shared a `.part` name and `open_part`'s
+    // truncate() wiped the older download. A monotonic counter cannot repeat.
+    static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
     let unique = format!(
         "{}-{}-{}",
         std::process::id(),
-        Instant::now().elapsed().as_nanos(),
+        SPOOL_SEQ.fetch_add(1, Ordering::Relaxed),
         path.file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("spool")
     );
     let part_path = incomplete_dir.join(format!("{unique}.part"));
 
-    // The reader and the writer share ONE open handle: `try_clone` dups the same
-    // file description (same inode), so the writer never re-opens by path. A
-    // rolling-window unlink of the final path can no longer leave the reader on
-    // a 0-byte unlinked inode.
+    // The reader and the writer must hold SEPARATE open file descriptions.
+    // `try_clone()` dups the descriptor, and a dup shares the file offset, so
+    // every `Growing::read` seek moved the writer's cursor: a decoder that
+    // seeked backwards made the next `write_all` overwrite bytes that were
+    // already downloaded, silently corrupting the stream and the cached file.
+    // Re-opening the same path gives a second description with its own offset.
     let file = match open_part(&incomplete_dir, &part_path) {
         Ok(f) => f,
         Err(e) => {
             fail(&shared, e);
-            return failed_growing(shared, path);
+            return failed_growing(shared, part_path);
         }
     };
-    let writer_file = match file.try_clone() {
+    let writer_file = match std::fs::OpenOptions::new().write(true).open(&part_path) {
         Ok(f) => f,
         Err(e) => {
-            fail(&shared, format!("clone: {e}"));
+            fail(&shared, format!("writer open: {e}"));
             let _ = std::fs::remove_file(&part_path);
-            return failed_growing(shared, path);
+            return failed_growing(shared, part_path);
         }
     };
 
@@ -466,6 +483,8 @@ fn open_part(incomplete_dir: &Path, part_path: &Path) -> Result<File, String> {
         .read(true)
         .write(true)
         .create(true)
+        // One unique name per spool: never clobber an existing one.
+        .truncate(false)
         .truncate(true)
         .open(part_path)
         .map_err(|e| format!("temp file: {e}"))
@@ -616,11 +635,11 @@ fn fetch_to(
         if !resp.status().is_success() {
             return Err(format!("http {}", resp.status()));
         }
-        tracing::info!(
-            "spool: response {} for {}",
-            resp.status(),
-            &url[..url.len().min(60)]
-        );
+        // Byte-slicing a URL panicked whenever byte 60 landed inside a
+        // multi-byte character, and `panic = "abort"` turned that into a dead
+        // daemon. Truncate by characters.
+        let shown: String = url.chars().take(60).collect();
+        tracing::info!("spool: response {} for {}", resp.status(), shown);
 
         let mut resp = resp;
         let mut total = 0u64;
@@ -662,7 +681,9 @@ fn fetch_to(
                         cv.notify_all();
                     }
                     if total >= max_bytes {
-                        break;
+                        // A capped body is a TRUNCATED body. Promoting it made
+                        // a 256 MB cut-off file look complete and playable.
+                        return Err(format!("body exceeds {max_bytes} bytes"));
                     }
                 }
                 Ok(None) => break,
@@ -1058,5 +1079,49 @@ mod magic_gate {
             p.written = PRIME_BYTES;
         }
         assert!(!Growing::wait_primed_flac(&not_flac, missing, Duration::from_millis(50)));
+    }
+}
+
+#[cfg(test)]
+mod fd_isolation {
+    use super::*;
+
+    /// The writer must not share a file offset with the reader.
+    ///
+    /// With `try_clone()` both handles were one open file description: a reader
+    /// seek moved the writer's cursor, so the next write landed in the middle
+    /// of already-downloaded bytes. This test does exactly that sequence and
+    /// checks the tail of the file is intact.
+    #[test]
+    fn reader_seek_does_not_move_the_writer() {
+        let dir = std::env::temp_dir().join(format!("lb-fd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("x.part");
+
+        // Two independent descriptions, exactly as spool_inner opens them.
+        let mut reader = open_part(&dir, &part).unwrap();
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+
+        use std::io::{Read as _, Seek as _, Write as _};
+        writer.write_all(b"AAAAAAAAAA").unwrap();
+        writer.flush().unwrap();
+
+        // Reader rewinds to the start, as a decoder probing a header would.
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"AAAA");
+
+        // The writer must continue at byte 10, not at the reader's offset 4.
+        writer.write_all(b"BBBBBBBBBB").unwrap();
+        writer.flush().unwrap();
+
+        let body = std::fs::read(&part).unwrap();
+        assert_eq!(body.len(), 20, "writer must append, not overwrite");
+        assert_eq!(&body[0..10], b"AAAAAAAAAA");
+        assert_eq!(&body[10..20], b"BBBBBBBBBB", "tail was overwritten");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

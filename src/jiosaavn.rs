@@ -119,6 +119,15 @@ pub async fn search_320(
             continue;
         }
 
+        // A version the caller never asked for is a different recording. This
+        // tier used to accept "Kesariya (Lofi Remix)" for "Kesariya" because
+        // containment is enough to pass — the listener got a remix instead of
+        // the song they pressed play on.
+        let raw_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if !version_matches(raw_title, title) {
+            continue;
+        }
+
         let dur_ms: i64 = more
             .get("duration")
             .and_then(|d| d.as_str())
@@ -130,6 +139,17 @@ pub async fn search_320(
         } else {
             0
         };
+        // Same rule as the lossless tier: an exact title+artist tolerates a
+        // long edit, a loose match does not.
+        let exact = normalise(raw_title) == want_title;
+        let ceiling = if exact && (want_artist.is_empty() || cand_artist.contains(&want_artist)) {
+            120_000
+        } else {
+            30_000
+        };
+        if wanted_ms > 0 && dur_ms > 0 && dur_delta > ceiling {
+            continue;
+        }
 
         let artist_bonus = if !want_artist.is_empty() && cand_artist.contains(&want_artist) {
             1
@@ -153,6 +173,30 @@ pub async fn search_320(
         )
         .with_depth(0, 44_100)
     })
+}
+
+/// Version words that change the recording. A candidate may only carry the
+/// ones the caller asked for.
+const VERSION_WORDS: &[&str] = &[
+    "remix", "reprise", "live", "cover", "karaoke", "instrumental", "slowed",
+    "sped", "speed", "extended", "lofi", "lo-fi", "acoustic", "unplugged",
+    "reverb", "edit", "mashup", "medley", "trap", "dubstep",
+];
+
+fn version_words(s: &str) -> Vec<String> {
+    normalise(s)
+        .split_whitespace()
+        .filter(|w| VERSION_WORDS.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// True when the candidate carries no version word the request did not use.
+fn version_matches(candidate: &str, wanted: &str) -> bool {
+    let allowed = version_words(wanted);
+    version_words(candidate)
+        .into_iter()
+        .all(|w| allowed.contains(&w))
 }
 
 fn normalise(s: &str) -> String {
@@ -232,5 +276,23 @@ mod fallback_tier {
         let promoted = rung.replace_all(url, "_320.mp4").to_string();
         let cleaned = ctrl.replace(&promoted, "").to_string();
         assert_eq!(cleaned, "https://aac.saavncdn.com/062/x_320.mp4");
+    }
+}
+
+#[cfg(test)]
+mod version_filter {
+    use super::*;
+
+    #[test]
+    fn unrequested_versions_are_rejected() {
+        assert!(version_matches("Kesariya", "Kesariya"));
+        assert!(!version_matches("Kesariya (Lofi Remix)", "Kesariya"));
+        assert!(!version_matches("Kesariya - Live", "Kesariya"));
+        // Asked for a remix, get a remix: fine.
+        assert!(version_matches("Kesariya Remix", "Kesariya Remix"));
+        // Asked for a remix, only the plain version exists: this is a fallback
+        // tier, so the original is allowed (better than silence). The reverse
+        // - getting a remix when the original was requested - is not.
+        assert!(version_matches("Kesariya", "Kesariya Remix"));
     }
 }
