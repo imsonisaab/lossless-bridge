@@ -82,10 +82,11 @@ pub fn quality_label(bit_depth: u8, sample_rate: u32, bitrate_kbps: u32) -> Stri
             "320 kbps".to_string()
         };
     }
-    let khz = if sample_rate >= 1000 {
-        format!("{:.1}", sample_rate as f64 / 1000.0)
-    } else {
-        sample_rate.to_string()
+    // Whole rates print as whole numbers: 96_000 -> "96", not "96.0".
+    let khz = match sample_rate {
+        0 => "44.1".to_string(),
+        r if r % 1000 == 0 => format!("{}", r / 1000),
+        r => format!("{:.1}", r as f64 / 1000.0),
     };
     let flavour = if bit_depth >= 24 { "Hi-Res Lossless" } else { "Lossless" };
     format!("{bit_depth} bit / {khz} kHz {flavour}")
@@ -144,6 +145,23 @@ mod tests {
             assert!(!label.contains("HI-RES ·"), "{label:?} is marketing");
             assert!(!label.contains("Spotify"), "{label:?} names a provider");
         }
+    }
+
+    #[test]
+    fn whole_kilohertz_never_prints_a_trailing_zero() {
+        // "96.0 kHz" reads like a float the daemon made up; 96 kHz is the rate
+        // the catalogue actually ships. 88.2 kHz stays as it is.
+        assert!(quality_label(24, 96_000, 0).contains("96 kHz"));
+        assert!(quality_label(24, 44_100, 0).contains("44.1 kHz"));
+        assert!(quality_label(24, 88_200, 0).contains("88.2 kHz"));
+        assert!(quality_label(24, 192_000, 0).contains("192 kHz"));
+    }
+
+    #[test]
+    fn an_unknown_rate_falls_back_to_the_catalogue_rate() {
+        // A zero sample rate with a real bit depth is a broken manifest, not a
+        // reason to print "0 bit / 0 kHz".
+        assert_eq!(quality_label(16, 0, 0), "16 bit / 44.1 kHz Lossless");
     }
 
     #[test]
