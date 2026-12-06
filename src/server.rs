@@ -436,8 +436,11 @@ pub async fn play(
     let position_ms = body.position_ms.unwrap_or(0);
 
     if title.is_empty() {
+        // 200, not 400: the extension's post() throws on any !res.ok and falls
+        // into the generic "daemon offline" path, so a contract-shaped body is
+        // what it can actually act on.
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             axum::Json(serde_json::json!({"status": "error", "error": "title required"})),
         );
     }
@@ -520,7 +523,7 @@ pub async fn play(
                     bit_depth: 16,
                     sample_rate: 44_100,
                 };
-                if st.player.play(bytes, meta, position_ms).is_ok() {
+                if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
                     tracing::info!("playback: local file {}", track.path.display());
                     prune_library(&st, &window, Some(track.path.as_path()));
                     return (
@@ -606,7 +609,7 @@ pub async fn play(
                 if crate::stream::Growing::wait_complete(&prog, Duration::from_secs(30)) {
                     match std::fs::read(&final_path) {
                         Ok(bytes) if !bytes.is_empty() => {
-                            let ok = st.player.play(bytes, fb_meta, position_ms).is_ok();
+                            let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
                             let _ = std::fs::remove_file(&final_path);
                             if ok {
                                 return (
@@ -671,7 +674,7 @@ pub async fn play(
                         bit_depth: 16,
                         sample_rate: 44_100,
                     };
-                    if st.player.play(bytes, meta, position_ms).is_ok() {
+                    if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
                         tracing::info!("playback: grabbed lossless {}", path.display());
                         prune_library(&st, &window, Some(path.as_path()));
                         return (
@@ -795,7 +798,7 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let ok = st.player.play(bytes, fb_meta, position_ms).is_ok();
+                        let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
                         let _ = std::fs::remove_file(&fb_dest);
                         if ok {
                             tracing::info!("playback: falling back to {} for {title}", fb.tier);
@@ -852,7 +855,7 @@ pub async fn play(
 
     let result = st
         .player
-        .play_source(Box::new(source), meta, position_ms);
+        .play_source_with_gen(Box::new(source), meta, position_ms, play_generation);
     // Keep `tmp`: it is the cache for a replay, and the rolling window removes
     // it once this track is no longer current or next.
     let _ = &tmp;
@@ -1177,7 +1180,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // Contract: a bad request is still a readable JSON error at 200.
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1233,13 +1237,15 @@ mod contract_tests {
     /// Every error path must answer with a shape the extension understands:
     /// status "error" or "unresolved", never a bare 5xx with no JSON.
     #[tokio::test]
-    async fn play_without_title_is_400_json() {
+    async fn play_without_title_is_a_contract_error() {
+        // 200 with status:"error": the extension throws on !res.ok, so a 4xx
+        // would look like "daemon offline" instead of "this request was bad".
         let r = test_router()
             .oneshot(Request::builder().method("POST").uri("/play")
                 .header("content-type", "application/json")
                 .body(Body::from("{}")).unwrap())
             .await.unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.status(), StatusCode::OK);
         let v = body_json(r).await;
         assert_eq!(v["status"], "error");
     }

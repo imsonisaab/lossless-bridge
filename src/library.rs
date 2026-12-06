@@ -114,7 +114,10 @@ impl Library {
         let gb = std::env::var("LOSSLESS_LIBRARY_MAX_GB")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(20.0);
+            // A streaming bridge keeps a small warm cache, not a music library.
+            // 20 GB was the harvester-era default; 2 GB holds the current and
+            // next track with room to spare.
+            .unwrap_or(2.0);
         (gb * 1024.0 * 1024.0 * 1024.0) as u64
     }
 
