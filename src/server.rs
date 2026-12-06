@@ -760,7 +760,9 @@ pub async fn play(
     // Look ahead first: every queued track is a download that starts now and
     // will be a local file by the time Spotify reaches it.
     if let Some(upcoming) = body.upcoming.as_ref() {
-        for t in upcoming.iter().take(1) {
+        // Warm the whole look-ahead (up to 4), not just the next one: the
+        // listener skips by hand and the buffer must already exist.
+        for t in upcoming.iter().take(4) {
             let ut = t
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1593,6 +1595,10 @@ pub async fn control(
 ) -> impl IntoResponse {
     match body.action.as_str() {
         "stop" => st.player.stop(),
+        // "halt" silences the deck without bumping the generation: a skip uses
+        // it to kill the old track right before /play, which must not be
+        // superseded by that same stop.
+        "halt" => st.player.halt(),
         "pause" => st.player.pause(),
         "resume" | "play" => {
             st.player.resume();

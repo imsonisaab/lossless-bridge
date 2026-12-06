@@ -291,6 +291,15 @@ impl Player {
         self.send_quiet(Cmd::Stop);
         self.bump_generation();
     }
+
+    /// Silence the deck WITHOUT bumping the generation.
+    ///
+    /// A skip must silence the old track instantly, but `stop()` also bumps the
+    /// generation - and the `/play` for the new track is issued right after, so
+    /// that bump would supersede the very play it is making room for.
+    pub fn halt(&self) {
+        self.send_quiet(Cmd::Stop);
+    }
     pub fn set_volume(&self, v: f32) {
         self.send_quiet(Cmd::Volume(v));
     }
