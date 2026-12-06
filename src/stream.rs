@@ -27,7 +27,10 @@ use std::time::{Duration, Instant};
 /// Enough for the decoder to read a FLAC header and ~3 seconds of 16-bit audio
 /// before playback starts, preventing immediate underrun/stalls on variable
 /// hosts like Monochrome.
-pub const PRIME_BYTES: u64 = 64_000;
+/// A FLAC decoder only needs the STREAMINFO header (a few hundred bytes) to
+/// start. 64 KB took 11.5 s on the real host's throttled connection while 4 KB
+/// lands in ~1 s, and every extra byte was pure silence.
+pub const PRIME_BYTES: u64 = 4_000;
 
 /// A FLAC stream starts with this four-byte marker. Anything else is not a
 /// lossless FLAC body and must never be played or cached.

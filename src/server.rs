@@ -961,18 +961,21 @@ pub async fn play(
     // parallel spools of the same URL cost at most 128 KB of extra bytes and
     // roughly halve both the wait and the chance of losing lossless entirely.
     let race_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // A newer /play supersedes this one too: watch the request token as well
-    // as the race's own cancel flag.
+    // A newer /play supersedes this one: stop the whole race. This is the ONLY
+    // thing that may set race_cancel - using it to stop the losing sibling also
+    // aborted that sibling's HTTP request, which surfaced as "Stalled" and made
+    // a perfectly good FLAC look like a miss.
     {
         let my_cancel = my_cancel.clone();
         let race_cancel = race_cancel.clone();
         tokio::spawn(async move {
             loop {
-                if my_cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+                if my_cancel
+                    .as_ref()
+                    .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+                    .unwrap_or(false)
+                {
                     race_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
-                if race_cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1013,10 +1016,10 @@ pub async fn play(
     for _ in 0..attempts {
         match race_rx.recv_timeout(Duration::from_millis(10000)) {
             Ok(Ok(p)) => {
+                // Winner. The loser keeps its own request alive (cancelling it
+                // here aborted its HTTP transfer and reported "Stalled"); it
+                // is simply never read, and its spool is reaped by the sweeper.
                 primed = Some(p);
-                // Winner: stop the loser rather than let it download a body
-                // nobody will play.
-                race_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
             Ok(Err(miss)) => {
