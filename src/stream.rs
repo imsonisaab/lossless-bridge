@@ -1219,7 +1219,12 @@ pub fn download_ranged(
     if !ranges_ok || total == 0 {
         return Err("host does not support ranges".into());
     }
-    let total = total.min(max_bytes);
+    // A capped body is a TRUNCATED body: its STREAMINFO still describes the
+    // full track, so a warm-cache check would accept it and play it until the
+    // decoder hit the cut - the "goes silent" failure. Refuse instead.
+    if total > max_bytes {
+        return Err(format!("body exceeds {max_bytes} bytes"));
+    }
 
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;

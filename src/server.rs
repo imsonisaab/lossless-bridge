@@ -615,15 +615,28 @@ fn download_ranged_atomic(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_bytes: u64,
 ) -> Result<u64, String> {
+    // Unique per download: prefetch and /play can fetch the same track at the
+    // same time (the listener skips to the track that was being prefetched).
+    // A shared `-full.flac` let them truncate each other's body and unlink the
+    // file the other was still writing, so a complete download was lost and
+    // the play fell back to the stuttering single-connection spool.
+    static FULL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let full = dest.with_file_name(format!(
-        "{}-full.flac",
-        dest.file_stem().and_then(|s| s.to_str()).unwrap_or("track")
+        "{}-full-{}-{}.flac",
+        dest.file_stem().and_then(|s| s.to_str()).unwrap_or("track"),
+        std::process::id(),
+        FULL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let r = crate::stream::download_ranged(client, url, full.clone(), Some(cancel.clone()), max_bytes);
     match r {
         Ok(n) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
-            std::fs::rename(&full, &dest).map_err(|e| format!("promote: {e}"))?;
-            Ok(n)
+            match std::fs::rename(&full, &dest) {
+                Ok(()) => Ok(n),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&full);
+                    Err(format!("promote: {e}"))
+                }
+            }
         }
         Ok(_) => {
             let _ = std::fs::remove_file(&full);
@@ -672,12 +685,10 @@ async fn download_lossless_within(
         ),
         Ok(Ok(Err(e))) => {
             tracing::info!("playback: ranged download failed ({e}), streaming instead");
-            let _ = std::fs::remove_file(&dest);
             return None;
         }
         Ok(Err(e)) => {
             tracing::info!("playback: ranged download task failed ({e}), streaming instead");
-            let _ = std::fs::remove_file(&dest);
             return None;
         }
         Err(_) => {
@@ -1131,6 +1142,9 @@ pub async fn play(
     .await
     {
         if st.player.generation() != play_generation {
+            // A newer /play owns the deck: the 320 body warming for THIS
+            // request is dead weight, so stop it instead of leaking its spool.
+            fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             return (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({"status": "superseded"})),
