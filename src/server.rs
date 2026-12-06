@@ -89,6 +89,10 @@ pub struct AppState {
     /// Queues a Soulseek download for anything that had to be streamed.
     pub harvester: Arc<crate::harvester::Harvester>,
     pub started: Instant,
+    /// Cancel flag for the in-flight track's downloads. A newer /play sets it,
+    /// so a superseded request stops pulling bytes instead of finishing a
+    /// 256 MB body nobody wants.
+    pub play_cancel: parking_lot::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl AppState {
@@ -109,6 +113,7 @@ impl AppState {
                 }),
             )]),
             started: Instant::now(),
+            play_cancel: parking_lot::Mutex::new(None),
         })
     }
 }
@@ -456,13 +461,19 @@ async fn prime_flac_within(
     url: String,
     dest: std::path::PathBuf,
     budget: Duration,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::result::Result<(
     crate::stream::Growing,
     std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
     std::path::PathBuf,
 ), PrimeMiss> {
-    let (src, prog, part) =
-        crate::stream::spool_media(client, url, 256 << 20, dest.clone());
+    let (src, prog, part) = crate::stream::spool_media_cancel(
+        client,
+        url,
+        256 << 20,
+        dest.clone(),
+        cancel,
+    );
     if crate::stream::Growing::wait_primed_flac(&prog, part.as_path(), budget) {
         return Ok((src, prog, dest));
     }
@@ -488,7 +499,7 @@ async fn prime_flac(
     std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
     std::path::PathBuf,
 )> {
-    prime_flac_within(client, url, dest, Duration::from_millis(25000))
+    prime_flac_within(client, url, dest, Duration::from_millis(25000), None)
         .await
         .ok()
 }
@@ -516,6 +527,17 @@ pub async fn play(
 
     let seq = body.play_seq.unwrap_or(0);
     let play_generation = st.player.bump_generation();
+    // A new /play means the previous one's downloads are pointless. Without
+    // this every skipped track left a writer thread pulling up to 256 MB.
+    {
+        let mut slot = st.play_cancel.lock();
+        if let Some(prev) = slot.take() {
+            prev.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        *slot = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    }
+    let my_cancel = st.play_cancel.lock().clone();
+
     // The extension matches /status.current.track_uri against its own URI;
     // echo back what Spotify sent so the comparison can succeed.
     let track_uri = body
@@ -846,6 +868,7 @@ pub async fn play(
             res.url.clone(),
             dest_try,
             Duration::from_millis(3000),
+            my_cancel.clone(),
         )
         .await
         {
