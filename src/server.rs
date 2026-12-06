@@ -1374,9 +1374,12 @@ pub async fn play(
         );
     }
     let Some((source, _progress, tmp)) = primed else {
-        // Lossless did not prime in time. The 320 body has been downloading
-        // in the background since before the first attempt, so this is a
-        // hand-off, not a fresh request.
+        // FLAC did not arrive in budget. The lossless host is too slow for
+        // real-time (measured 135 KB/s vs the 176 KB/s a 16-bit FLAC needs),
+        // so streaming it would stutter. The 320 body has been downloading in
+        // the background since before the first attempt, so this is a
+        // hand-off, not a fresh request - and 320 is what the built-in
+        // speakers can actually reproduce anyway.
         let fb_bundle = fallback_rx.recv_timeout(Duration::from_secs(25)).ok();
         if let Some((fb, _fb_src, fb_prog, fb_dest)) = fb_bundle {
             // P1-5: the extension aborts /play at 35 s; if the daemon is still
