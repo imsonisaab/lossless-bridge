@@ -10,11 +10,11 @@
 //! free of the device, so decoding can be verified without making a sound.
 
 use std::io::{BufReader, Cursor, Read, Seek};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
@@ -111,6 +111,95 @@ pub struct Snapshot {
     pub meta: Meta,
 }
 
+/// Live counters written by the audio callback as samples are actually mixed.
+///
+/// `Sink::empty()` and `Sink::get_pos()` are only updated when the callback
+/// pulls the source, and the shared `Snapshot` is only published when the
+/// audio thread handles a command. Without these counters the daemon claimed
+/// "playing" from the moment of `append()` and reported position 0 forever,
+/// even when the decoder was never pulled (a dead or detached output stream).
+#[derive(Debug, Default)]
+struct LiveProgress {
+    samples: AtomicU64,
+    started: AtomicBool,
+    ended: AtomicBool,
+    rate: AtomicU32,
+    channels: AtomicU32,
+}
+
+impl LiveProgress {
+    fn begin(rate: u32, channels: u32) -> Arc<Self> {
+        let p = Arc::new(Self::default());
+        p.rate.store(rate, Ordering::Relaxed);
+        p.channels.store(channels.max(1), Ordering::Relaxed);
+        p
+    }
+
+    fn started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
+    /// Interleaved samples pulled so far, converted to track time. `None`
+    /// until a decoder has been handed to the mixer at a known rate.
+    fn position_ms(&self) -> Option<u64> {
+        let rate = self.rate.load(Ordering::Relaxed) as u64;
+        let channels = self.channels.load(Ordering::Relaxed) as u64;
+        if rate == 0 || channels == 0 {
+            return None;
+        }
+        Some(self.samples.load(Ordering::Relaxed) * 1000 / (rate * channels))
+    }
+}
+
+/// Counts what the mixer actually pulls out of a decoder.
+struct ProgressSource<S> {
+    inner: S,
+    live: Arc<LiveProgress>,
+}
+
+impl<S> ProgressSource<S> {
+    fn new(inner: S, live: Arc<LiveProgress>) -> Self {
+        Self { inner, live }
+    }
+}
+
+impl<S: Iterator> Iterator for ProgressSource<S> {
+    type Item = S::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next();
+        if item.is_some() {
+            self.live.started.store(true, Ordering::Relaxed);
+            self.live.samples.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.live.ended.store(true, Ordering::Relaxed);
+        }
+        item
+    }
+}
+
+impl<S: Source> Source for ProgressSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
 /// The audio thread's last known state, published after every command.
 ///
 /// `/status` reads this instead of round-tripping a `Cmd::Snapshot` with a
@@ -119,6 +208,9 @@ pub struct Snapshot {
 #[derive(Debug, Clone)]
 pub struct SharedSnapshot {
     inner: Arc<parking_lot::RwLock<Snapshot>>,
+    /// Counters of the track the deck currently holds. Replaced on every
+    /// play, so a stopped old source cannot mark the new one as ended.
+    live: Arc<parking_lot::RwLock<Arc<LiveProgress>>>,
 }
 
 impl SharedSnapshot {
@@ -130,7 +222,19 @@ impl SharedSnapshot {
                 volume: 1.0,
                 meta: Meta::default(),
             })),
+            live: Arc::new(parking_lot::RwLock::new(Arc::new(LiveProgress::default()))),
         }
+    }
+
+    /// Start counting a new track, replacing the previous counters.
+    fn begin_live(&self, rate: u32, channels: u32) -> Arc<LiveProgress> {
+        let live = LiveProgress::begin(rate, channels);
+        *self.live.write() = live.clone();
+        live
+    }
+
+    fn clear_live(&self) {
+        *self.live.write() = Arc::new(LiveProgress::default());
     }
 
     fn publish(&self, s: Snapshot) {
@@ -138,8 +242,29 @@ impl SharedSnapshot {
     }
 
     /// Never blocks on the audio thread: a stale value is reported as-is.
+    ///
+    /// The position and the playing/loading decision are overlaid from the
+    /// callback counters, so `/status` is honest between commands: it moves
+    /// while samples flow, says `loading` before the first one, and stops
+    /// saying `playing` once the source has ended.
     pub fn read(&self) -> Snapshot {
-        self.inner.read().clone()
+        let mut s = self.inner.read().clone();
+        if s.state == State::Idle {
+            return s;
+        }
+        let live = self.live.read().clone();
+        if let Some(ms) = live.position_ms() {
+            s.position_ms = ms;
+        }
+        if live.ended() {
+            if s.state == State::Playing {
+                s.state = State::Idle;
+            }
+        } else if !live.started() && s.state == State::Playing {
+            // Appended but not a single sample mixed yet: not "playing".
+            s.state = State::Loading;
+        }
+        s
     }
 }
 
@@ -340,23 +465,20 @@ impl Player {
 
 /// Does the cached stream still point at the default output?
 ///
-/// rodio exposes the sink, not the device list, so the cheapest honest probe is
-/// "can we still open the default stream?". A queued play is exactly the moment
-/// it is safe to find out: reopening is cheap and the old sink is about to be
-/// replaced anyway. If the probe fails we keep the existing stream (a transient
-/// failure must not kill a working one) and let the caller's own
-/// `open_stream()` retry path handle a real loss.
-fn device_still_default(current: &Option<OutputStream>) -> bool {
-    if current.is_none() {
-        return false;
-    }
-    match OutputStreamBuilder::open_default_stream() {
-        Ok(probe) => {
-            drop(probe);
-            true
+/// rodio exposes the sink, not the device list. The old check here opened a
+/// SECOND output stream just to see whether it could, and dropped it - a probe
+/// that can disturb the device without proving the live stream is producing
+/// anything. A stream is now judged by whether its callback actually pulls
+/// samples (see `wait_for_samples`), so there is nothing to probe.
+fn wait_for_samples(live: &LiveProgress, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    while !live.started() {
+        if Instant::now() >= deadline {
+            return false;
         }
-        Err(_) => false,
+        thread::sleep(Duration::from_millis(5));
     }
+    true
 }
 
 /// A sink with nothing left to play is not "playing", whatever flag got us
@@ -398,8 +520,14 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
     // Publish helper: /status reads this without touching the audio thread.
     macro_rules! publish {
         () => {{
-            let empty = sink.as_ref().is_some_and(|s| s.empty());
-            let settled = settle(state, empty);
+            // `Sink::empty()` is unreliable here: the queue keeps the sink
+            // non-empty forever, so it said "playing" even after the source
+            // ended. Our own counter knows when the decoder actually ended.
+            let ended = sink
+                .as_ref()
+                .map(|_| shared.live.read().ended())
+                .unwrap_or(false);
+            let settled = settle(state, ended);
             shared.publish(Snapshot {
                 state: settled,
                 position_ms: sink
@@ -442,12 +570,7 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                 let result = (|| -> Result<(), String> {
                     let decoder = Decoder::try_from(BufReader::new(BoxReader(source)))
                         .map_err(|e| format!("decode: {e}"))?;
-                    eprintln!(
-                        "TRACE decoder: rate={} ch={} dur={:?}",
-                        decoder.sample_rate(),
-                        decoder.channels(),
-                        decoder.total_duration()
-                    );
+                    let live = shared.begin_live(decoder.sample_rate(), decoder.channels() as u32);
                     // Re-open on a dead or missing device: unplugging
                     // headphones or a CoreAudio change used to leave audio
                     // dead until the daemon restarted.
@@ -459,39 +582,32 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                     if gen < generation.load(Ordering::SeqCst) {
                         return Err(SUPERSEDED.to_string());
                     }
-                    // Re-open the device when the old stream is dead or the
-                    // default output changed (headphone unplug, CoreAudio
-                    // switch). Caching the first OutputStream forever left the
-                    // sink non-empty and the listener in silence until restart.
-                    if stream.is_some() && !device_still_default(&stream) {
-                        tracing::info!("audio device changed: reopening the output stream");
-                        if let Some(old) = sink.take() {
-                            old.stop();
-                        }
-                        stream = None;
-                    }
-                    if stream.is_none() {
-                        stream = Some(open_stream()?);
-                    }
-                    let handle = stream.as_ref().ok_or("no output stream")?;
+                    // Clone the mixer so `stream` can be dropped below without a
+                    // live borrow (a dead stream is reopened on the next play).
+                    let mixer = stream
+                        .as_ref()
+                        .ok_or("no output stream")?
+                        .mixer()
+                        .clone();
                     if let Some(old) = sink.take() {
                         old.stop();
                     }
-                    let s = Sink::connect_new(handle.mixer());
+                    let s = Sink::connect_new(&mixer);
                     s.set_volume(volume * scale);
                     // Append BEFORE seeking: calling try_seek on an empty sink
                     // is a silent no-op, so mid-song resumes always started at 0:00.
-                    s.append(decoder);
-                    eprintln!(
-                        "TRACE after append: empty={} pos={:?} stream_cfg={:?}",
-                        s.empty(),
-                        s.get_pos(),
-                        handle.config()
-                    );
-                    std::thread::sleep(Duration::from_millis(1000));
-                    eprintln!("TRACE +1s: empty={} pos={:?}", s.empty(), s.get_pos());
-                    std::thread::sleep(Duration::from_millis(1000));
-                    eprintln!("TRACE +2s: empty={} pos={:?}", s.empty(), s.get_pos());
+                    s.append(ProgressSource::new(decoder, live.clone()));
+                    // An appended sink is not "playing": only the mixer callback
+                    // can prove a sample came out. A dead output stream accepts
+                    // the append and plays nothing, which is exactly the
+                    // "playing but silent, position 0" bug.
+                    if !wait_for_samples(&live, Duration::from_millis(300)) {
+                        s.stop();
+                        stream = None;
+                        state = State::Idle;
+                        meta = Meta::default();
+                        return Err("output stream produced no samples".to_string());
+                    }
                     if position_ms > 0 {
                         if let Err(e) = s.try_seek(Duration::from_millis(position_ms)) {
                             tracing::debug!("initial seek to {position_ms}ms unsupported: {e}");
@@ -527,6 +643,7 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                 if let Some(s) = sink.take() {
                     s.stop();
                 }
+                shared.clear_live();
                 state = State::Idle;
                 meta = Meta::default();
                 publish!();
@@ -566,6 +683,62 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pulling samples through the wrapper is what proves playback: the
+    /// counters must move with the decoder, and end when it ends.
+    #[test]
+    fn progress_source_counts_samples_and_end() {
+        let live = LiveProgress::begin(44_100, 2);
+        let pcm = vec![0.1f32; 400];
+        let mut src = ProgressSource::new(
+            rodio::buffer::SamplesBuffer::new(2, 44_100, pcm),
+            live.clone(),
+        );
+        assert_eq!(src.channels(), 2, "wrapper must delegate channels");
+        assert_eq!(src.sample_rate(), 44_100, "wrapper must delegate rate");
+        assert!(!live.started(), "nothing pulled yet");
+
+        let _: Vec<f32> = src.by_ref().take(200).collect();
+        assert!(live.started(), "samples pulled must mark it started");
+        // 200 interleaved samples / 2 channels = 100 frames at 44.1 kHz.
+        assert_eq!(live.position_ms(), Some(2));
+        assert!(!live.ended());
+
+        let rest: Vec<f32> = src.collect();
+        assert_eq!(rest.len(), 200);
+        assert!(live.ended(), "the decoder ending must mark it ended");
+    }
+
+    /// The bug: state was `Playing` from the moment of `append()`, so a sink
+    /// that the mixer never pulled still looked healthy, with position 0.
+    #[test]
+    fn snapshot_is_loading_until_samples_flow_and_idle_once_ended() {
+        let shared = SharedSnapshot::new();
+        shared.publish(Snapshot {
+            state: State::Playing,
+            position_ms: 0,
+            volume: 1.0,
+            meta: Meta::default(),
+        });
+        let live = shared.begin_live(44_100, 2);
+
+        assert_eq!(shared.read().state, State::Loading, "appended is not playing");
+        assert_eq!(shared.read().position_ms, 0);
+
+        // One second of stereo audio actually mixed.
+        live.samples.fetch_add(44_100 * 2, Ordering::Relaxed);
+        live.started.store(true, Ordering::Relaxed);
+        let s = shared.read();
+        assert_eq!(s.state, State::Playing, "samples flowing is playing");
+        assert_eq!(s.position_ms, 1000, "position comes from the callback");
+
+        live.ended.store(true, Ordering::Relaxed);
+        assert_eq!(shared.read().state, State::Idle, "an ended source is not playing");
+
+        // A stop clears the counters so the next track starts at zero.
+        shared.clear_live();
+        assert_eq!(shared.read().position_ms, 0);
+    }
 
     #[test]
     fn probe_rejects_garbage_without_panicking() {
