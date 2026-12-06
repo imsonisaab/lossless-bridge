@@ -702,6 +702,47 @@ pub async fn play(
     // plus a search that could have been running the whole time.
     st.harvester.harvest(title.clone(), artist.clone());
 
+    // A finished download beats every network path, including the resolve:
+    // zero search, zero prime budget, zero chance of a 320 fallback. Warmed
+    // bytes used to be fetched again from scratch here.
+    if let Some((bytes, depth, rate)) = warm_cached_flac(&title, duration_ms) {
+        if st.player.generation() == play_generation {
+            let meta = Meta {
+                track_uri: track_uri.clone(),
+                title: title.clone(),
+                artist: artist.clone(),
+                codec: "FLAC".into(),
+                tier: crate::resolver::quality_label(depth, rate, 0),
+                source: "cache".into(),
+                bitrate_kbps: 0,
+                duration_ms: duration_ms as u64,
+                bit_depth: depth,
+                sample_rate: rate,
+            };
+            if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
+                tracing::info!("playback: served {title} from the download cache");
+                prune_library(&st, &window, Some(stream_cache_path(&title).as_path()));
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": "playing",
+                        "tier": crate::resolver::quality_label(depth, rate, 0),
+                        "codec": "FLAC",
+                        "bitrate_kbps": 0,
+                        "source": "cache",
+                        "bit_depth": depth,
+                        "sample_rate": rate,
+                        "play_seq": seq,
+                        "position_ms": position_ms,
+                        "pcm_ready": true,
+                    })),
+                );
+            }
+        } else {
+            return (StatusCode::OK, axum::Json(serde_json::json!({"status": "superseded"})));
+        }
+    }
+
     // Lossless only: ask for the FLAC tier directly. The 320 rung is never even
     // constructed on this path, so it cannot leak into playback by accident.
     let Some(res) = race_resolve(

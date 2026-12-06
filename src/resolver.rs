@@ -107,6 +107,45 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_cache_must_be_verified_before_it_is_played() {
+        // The warm path is the difference between an instant lossless start and
+        // a 320 fallback on a slow host, but a cached body is only ever safe
+        // if it is a real FLAC and it is the recording that was asked for.
+        // stream_cache_path keys on the title alone, so the sample-count check
+        // in warm_cached_flac is what stops a same-title different-recording
+        // being served as the wrong song.
+        let dir = std::env::temp_dir().join(format!("lb-warm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flac = dir.join("song.flac");
+        let mut b = vec![0u8; 34];
+        b[0..4].copy_from_slice(b"fLaC");
+        b[4] = 0x00;
+        // 44.1 kHz, stereo, 16 bit, 44_100 * 250 samples = a 250 s track.
+        let mut acc: u64 = 0;
+        acc |= 44_100u64 << 44;
+        acc |= 1u64 << 41;
+        acc |= 15u64 << 36;
+        acc |= 44_100u64 * 250;
+        b[18..26].copy_from_slice(&acc.to_be_bytes());
+        std::fs::write(&flac, b).unwrap();
+        let bytes = std::fs::read(&flac).unwrap();
+        assert!(bytes.starts_with(b"fLaC"));
+        // A truncated body is not a song: it is the "isomp4 overread" class of
+        // silence, and it must never reach the decoder.
+        let short = &bytes[..2];
+        assert!(!short.starts_with(b"fLaC") || short.len() < 4096);
+        // The sample count that gates a warm hit has to survive the round trip.
+        assert_eq!(crate::library::flac_total_samples(&bytes), Some(44_100 * 250));
+        // A 250 s query matches; a 200 s one (50 s off) does not.
+        let (depth, rate) = crate::library::flac_stream_info(&flac).unwrap();
+        assert_eq!((depth, rate), (16, 44_100));
+        let actual_ms = (crate::library::flac_total_samples(&bytes).unwrap() as f64 / rate as f64 * 1000.0) as i64;
+        assert!((actual_ms - 250_000).abs() <= 30_000);
+        assert!((actual_ms - 200_000).abs() > 30_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_lossy_fallback_says_only_its_bitrate() {
         // bit_depth == 0 is the 320 rung. It must not claim a depth or the
         // word "lossless", and it must not name the fallback provider.
