@@ -769,7 +769,7 @@ pub async fn play(
             st.client.clone(),
             res.url.clone(),
             dest_try,
-            Duration::from_millis(8000),
+            Duration::from_millis(6000),
         )
         .await;
         if primed.is_some() {

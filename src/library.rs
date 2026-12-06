@@ -364,17 +364,51 @@ impl Library {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
 
         scored.into_iter().next().map(|(_, _, t)| {
+            // Same listener-facing label as every other lossless tier, with
+            // the depth read from the file rather than assumed.
+            let depth = flac_bit_depth(&t.path).unwrap_or(16);
+            let tier = if depth >= 24 {
+                format!("{depth} bit / 44.1 kHz Hi-Res Lossless")
+            } else {
+                format!("{depth} bit / 44.1 kHz Lossless")
+            };
             let res = Resolved::new(
                 format!("file://{}", t.path.display()),
-                "Local · FLAC lossless",
+                tier,
                 "FLAC",
                 1000,
-                "soulseek",
+                "library",
             )
-            .with_depth(24, 44_100);
+            .with_depth(depth, 44_100);
             (res, t.clone())
         })
     }
+}
+
+/// Read the bit depth out of a FLAC STREAMINFO block.
+///
+/// Layout: "fLaC", then metadata blocks; the first is always STREAMINFO whose
+/// body starts at bit 0 with min/max blocksize (32 bits) and then 20 bits of
+/// min/max framesize; bits 20..25 of the 5th byte hold (channels-1) and
+/// bits 25..29 hold (bits_per_sample-1). Reading it beats assuming 24.
+fn flac_bit_depth(path: &Path) -> Option<u8> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    // 4 ("fLaC") + 4 (block header) + 14 of STREAMINFO reaches byte 21, which
+    // is where the bits-per-sample nibble ends.
+    let mut head = [0u8; 22];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"fLaC" {
+        return None;
+    }
+    // Byte 4 is the first metadata block header (type 0 = STREAMINFO).
+    if head[4] & 0x7f != 0 {
+        return None;
+    }
+    // STREAMINFO body starts at byte 8. Bits per sample live in bytes 12-13
+    // of the body: 20+20+... -> the value is (b[12] & 0x01) << 4 | b[13] >> 4.
+    let bps = ((head[20] & 0x01) << 4) | (head[21] >> 4);
+    Some(bps + 1)
 }
 
 fn walkdir_paths(dir: &Path, depth: usize) -> Vec<PathBuf> {
@@ -782,5 +816,42 @@ mod tests {
     fn empty_library_never_matches() {
         let lib = Library::new(vec![]);
         assert!(lib.lookup("Kesariya", "Arijit Singh").is_none());
+    }
+}
+
+#[cfg(test)]
+mod bit_depth_tests {
+    use super::*;
+
+    /// A synthetic STREAMINFO with bits_per_sample = 24 must read back as 24,
+    /// and one with 16 must read back as 16. The old code assumed 24 for every
+    /// file, which mislabelled 16-bit library tracks as Hi-Res.
+    #[test]
+    fn reads_bits_per_sample_from_streaminfo() {
+        fn write_flac(path: &Path, bps_minus_1: u8) {
+            let mut b = vec![0u8; 34];
+            b[0..4].copy_from_slice(b"fLaC");
+            b[4] = 0x00; // last-block, type 0 (STREAMINFO)
+            // STREAMINFO body starts at byte 8. Pack rate|channels|bps into the
+            // 32 bits that begin at body byte 10 (file byte 18).
+            let sr: u32 = 44_100;
+            let ch_minus_1: u8 = 1; // stereo
+            let mut acc: u64 = 0;
+            acc |= (sr as u64) << 44;
+            acc |= ((ch_minus_1 as u64) & 0x7) << 41;
+            acc |= ((bps_minus_1 as u64) & 0x1f) << 36;
+            b[18..26].copy_from_slice(&acc.to_be_bytes());
+            std::fs::write(path, b).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("lb-bps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p16 = dir.join("a16.flac");
+        let p24 = dir.join("a24.flac");
+        write_flac(&p16, 15);
+        write_flac(&p24, 23);
+        assert_eq!(flac_bit_depth(&p16), Some(16));
+        assert_eq!(flac_bit_depth(&p24), Some(24));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
