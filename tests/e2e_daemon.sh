@@ -59,9 +59,17 @@ leak=$(printf '%s' "$r" | grep -ciE "monochrome|saavncdn|jiosaavn\.com|soulseek|
 chk "no provider leak" "0" "$leak"
 
 echo "== current.track_uri echoed (extension sameUri check) =="
-play '{"title":"Panga","artist":"Diljit Dosanjh","duration_ms":282000,"track_uri":"spotify:track:e2e2"}' > /dev/null
-curl -s --max-time 5 "$BASE/status" > /tmp/e2e_status.json
-chk "track_uri echoed" "spotify:track:e2e2" "$(jget "d['current']['track_uri']" < /tmp/e2e_status.json)"
+# Needs a track that actually starts; retry a couple of times because the
+# lossless host misses intermittently and a failed play leaves current null.
+echoed=""
+for attempt in 1 2 3; do
+  play '{"title":"Panga","artist":"Diljit Dosanjh","duration_ms":282000,"track_uri":"spotify:track:e2e2"}' > /dev/null
+  curl -s --max-time 5 "$BASE/status" > /tmp/e2e_status.json
+  echoed=$(jget "d['current']['track_uri']" < /tmp/e2e_status.json)
+  [ "$echoed" = "spotify:track:e2e2" ] && break
+  sleep 1
+done
+chk "track_uri echoed" "spotify:track:e2e2" "$echoed"
 stop
 
 echo "== control surface answers every action =="

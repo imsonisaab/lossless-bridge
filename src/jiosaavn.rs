@@ -30,6 +30,11 @@ pub fn decrypt_media_url(enc_b64: &str) -> Option<String> {
         return None;
     }
     let raw = base64::engine::general_purpose::STANDARD.decode(enc).ok()?;
+    // DES-ECB works in 8-byte blocks; anything else is a corrupt payload and
+    // would otherwise decode into a garbage URL.
+    if raw.is_empty() || raw.len() % 8 != 0 {
+        return None;
+    }
     if raw.is_empty() {
         return None;
     }
@@ -70,6 +75,21 @@ pub async fn search_320(
     artist: &str,
     wanted_ms: u32,
 ) -> Option<Resolved> {
+    search_320_capped(client, title, artist, wanted_ms, 2500).await
+}
+
+/// Search JioSaavn with an explicit search-call budget.
+///
+/// The 2.5 s default is right for the first attempt, but a retry that reuses a
+/// cached "no lossless" verdict has already spent its time proving that - it can
+/// afford a slower search rather than handing the listener silence.
+pub async fn search_320_capped(
+    client: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    wanted_ms: u32,
+    search_budget_ms: u64,
+) -> Option<Resolved> {
     let query = format!("{title} {artist}").trim().to_string();
     let url = format!(
         "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q={}",
@@ -79,7 +99,7 @@ pub async fn search_320(
     let resp = client
         .get(&url)
         .header("User-Agent", crate::USER_AGENT)
-        .timeout(std::time::Duration::from_millis(2500))
+        .timeout(std::time::Duration::from_millis(search_budget_ms))
         .send()
         .await
         .ok()?;
@@ -166,7 +186,7 @@ pub async fn search_320(
     best.map(|(_, url)| {
         Resolved::new(
             url,
-            "JioSaavn 320 kbps",
+            "320 kbps",
             "AAC",
             320,
             "jiosaavn-fallback",
@@ -199,10 +219,20 @@ fn version_matches(candidate: &str, wanted: &str) -> bool {
         .all(|w| allowed.contains(&w))
 }
 
+/// Keep combining marks (Devanagari matras, Arabic diacritics): `is_alphanumeric`
+/// is false for Mn/Mc, so stripping them shattered Hindi titles into consonant
+/// soup and made a Latin/Devanagari pair uncomparable.
+fn keep_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{0900}'..='\u{097F}').contains(&c)
+        || ('\u{0600}'..='\u{06FF}').contains(&c)
+}
+
 fn normalise(s: &str) -> String {
     s.to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if keep_char(c) { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()

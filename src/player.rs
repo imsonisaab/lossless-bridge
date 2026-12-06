@@ -118,11 +118,14 @@ impl Player {
         // superseded ones) read the same atomic, so they cannot drift.
         let generation = Arc::new(AtomicU64::new(0));
         let thread_generation = Arc::clone(&generation);
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("lossless-audio".into())
             .spawn(move || audio_thread(rx, thread_generation))
-            .map_err(|e| format!("spawn audio thread: {e}"))
-            .ok();
+        {
+            // Without a thread every send fails; say so loudly at startup
+            // rather than letting each play time out into "success".
+            tracing::error!("cannot spawn the audio thread: {e}");
+        }
 
         Arc::new(Self {
             tx: Mutex::new(tx),
@@ -138,10 +141,19 @@ impl Player {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn send(&self, cmd: Cmd) {
-        // A dead audio thread must not take a request down with it.
-        if let Err(e) = self.tx.lock().send(cmd) {
-            tracing::warn!("audio thread gone: {e}");
+    /// Returns Err when the audio thread is gone, so a caller that needs an
+    /// ack (Play) can fail honestly instead of waiting for a timeout.
+    fn send(&self, cmd: Cmd) -> Result<(), String> {
+        self.tx
+            .lock()
+            .send(cmd)
+            .map_err(|e| format!("audio thread gone: {e}"))
+    }
+
+    /// Fire-and-forget: a dead thread is logged, not propagated.
+    fn send_quiet(&self, cmd: Cmd) {
+        if let Err(e) = self.send(cmd) {
+            tracing::warn!("{e}");
         }
     }
 
@@ -208,39 +220,54 @@ impl Player {
         generation: u64,
     ) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.send(Cmd::Play { source, meta, position_ms, generation, ack: ack_tx });
+        self.send(Cmd::Play { source, meta, position_ms, generation, ack: ack_tx })?;
         // A short wait reports a real failure (device missing, bad codec) without
         // stalling the request: an MP4 whose moov atom sits at the end only
         // finishes decoding once the spool has the whole track.
         match ack_rx.recv_timeout(Duration::from_millis(900)) {
             Ok(r) => r,
-            Err(_) => Ok(()),
+            // Disconnected means the audio thread is GONE: every later play
+            // would "succeed" into permanent silence. Timeout is different:
+            // the decode is simply slow (a growing MP4), so the play stands.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("audio thread is gone".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
         }
     }
 
     pub fn pause(&self) {
-        self.send(Cmd::Pause);
+        self.send_quiet(Cmd::Pause);
     }
     pub fn resume(&self) {
-        self.send(Cmd::Resume);
+        self.send_quiet(Cmd::Resume);
     }
     pub fn stop(&self) {
-        self.send(Cmd::Stop);
+        self.send_quiet(Cmd::Stop);
         self.bump_generation();
     }
     pub fn set_volume(&self, v: f32) {
-        self.send(Cmd::Volume(v));
+        self.send_quiet(Cmd::Volume(v));
     }
     pub fn set_scale(&self, v: f32) {
-        self.send(Cmd::Scale(v));
+        self.send_quiet(Cmd::Scale(v));
     }
     pub fn seek(&self, ms: u64) {
-        self.send(Cmd::Seek(ms));
+        self.send_quiet(Cmd::Seek(ms));
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let (tx, rx) = mpsc::channel();
-        self.send(Cmd::Snapshot(tx));
+        if let Err(e) = self.send(Cmd::Snapshot(tx.clone())) {
+            // No snapshot: report a stopped player rather than hanging.
+            let _ = tx.send(Snapshot {
+                state: State::Idle,
+                position_ms: 0,
+                volume: 1.0,
+                meta: Meta::default(),
+            });
+            tracing::warn!("{e}");
+        }
         rx.recv_timeout(Duration::from_millis(600))
             .unwrap_or(Snapshot {
                 state: State::Idle,

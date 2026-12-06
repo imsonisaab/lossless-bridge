@@ -38,6 +38,11 @@ const FLAC_MAGIC: [u8; 4] = *b"fLaC";
 /// decode forever.
 const EOF_SEEK_BUDGET: Duration = Duration::from_secs(30);
 
+/// Longest a single `read` will wait on a writer that is alive but not
+/// producing. Beyond this the decoder gets an error instead of a wedged
+/// audio callback.
+const READ_STALL_BUDGET: Duration = Duration::from_secs(8);
+
 /// Per-chunk HTTP read timeout so a stalled upstream connection fails cleanly
 /// instead of hanging until the 120s total request timeout.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
@@ -191,8 +196,11 @@ impl Growing {
 impl Read for Growing {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (lock, cv) = &*self.shared;
+        // A live-but-stalled writer must not wedge the audio callback for the
+        // full chunk/request timeout. Bound the total wait.
+        let deadline = Instant::now() + READ_STALL_BUDGET;
         loop {
-            let p = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = &p.failed {
                 return Err(io::Error::new(io::ErrorKind::Other, e.clone()));
             }
@@ -236,9 +244,17 @@ impl Read for Growing {
                     ));
                 }
             }
-            let _ = cv
-                .wait_timeout(p, Duration::from_millis(200))
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "spool made no progress",
+                ));
+            }
+            let (next, _) = cv
+                .wait_timeout(p, left.min(Duration::from_millis(200)))
                 .unwrap_or_else(|e| e.into_inner());
+            p = next;
         }
     }
 }
@@ -249,7 +265,7 @@ impl Seek for Growing {
         let target = match from {
             SeekFrom::Start(n) => n,
             SeekFrom::Current(n) => (self.pos as i64 + n).max(0) as u64,
-            SeekFrom::End(_) => {
+            SeekFrom::End(n) => {
                 // An MP4 keeps its moov atom at the end, so the decoder seeks to
                 // the end before it can even identify the container. While the
                 // spool is still filling, the real end is unknown: wait for it
@@ -259,6 +275,9 @@ impl Seek for Growing {
                 let (lock, cv) = &*self.shared;
                 let deadline = Instant::now() + EOF_SEEK_BUDGET;
                 let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = &p.failed {
+                    return Err(io::Error::new(io::ErrorKind::Other, e.clone()));
+                }
                 while !p.done && p.failed.is_none() {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -269,7 +288,10 @@ impl Seek for Growing {
                         .unwrap_or_else(|e| e.into_inner());
                     p = next;
                 }
-                p.written
+                // Honour the offset: End(-1024) means "1024 bytes before the
+                // end". Ignoring `n` sent decoders that probe the last frame
+                // to the wrong place.
+                p.written.saturating_add_signed(n)
             }
         };
         self.pos = target;

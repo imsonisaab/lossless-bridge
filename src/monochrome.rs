@@ -167,18 +167,11 @@ fn best_from_tracks(items: &[serde_json::Value], base: &str, q: &Query<'_>) -> O
             continue;
         };
 
-        // Label the listener sees: "24 bit / 96 kHz lossless" style, never the
+        // Label the listener sees: "24 bit / 44.1 kHz lossless" style, never the
         // provider name. 44.1 kHz is the catalogue rate; 16 bit is the floor.
         let stream = format!("{base}/track/{id}");
         let depth = score.bit_depth;
-        // Listener-facing label only. 24-bit masters say "Hi-Res"; everything
-        // else is plain lossless. No provider name, no fake bitrate.
-        let tier = if depth >= 24 {
-            format!("{depth} bit / 44.1 kHz Hi-Res Lossless")
-        } else {
-            format!("{depth} bit / 44.1 kHz Lossless")
-        };
-        let res = Resolved::new(stream, &tier, "FLAC", 1000, "monochrome")
+        let res = Resolved::new(stream, "lossless", "FLAC", 0, "monochrome")
             .with_depth(depth, 44_100);
 
         let keep = match &best {

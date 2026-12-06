@@ -219,14 +219,10 @@ pub async fn resolve(
 
     if let Some(hit) = st.cache.lock().get(&key) {
         if hit.at.elapsed() < RESOLVE_TTL {
-            let mut res = hit.res.clone();
-            res.tier = match mode_label(mode) { "" => res.tier.clone(), l => format!("{} · {}", l, res.tier) };
-            return (StatusCode::OK, axum::Json(res)).into_response();
+            return (StatusCode::OK, axum::Json(public_resolve(&hit.res))).into_response();
         }
     }
 
-    // Race the two providers that can answer fastest, exactly as the Python
-    // resolver does, but with tokio tasks instead of threads.
     let resolved = race_resolve(
         &st.client,
         &title,
@@ -238,20 +234,29 @@ pub async fn resolve(
     .await;
 
     match resolved {
-        Some(mut res) => {
-            res.tier = match mode_label(mode) { "" => res.tier.clone(), l => format!("{} · {}", l, res.tier) };
+        Some(res) => {
             st.cache.lock().put(key, Cached { at: Instant::now(), res: res.clone() });
-            (StatusCode::OK, axum::Json(res)).into_response()
+            (StatusCode::OK, axum::Json(public_resolve(&res))).into_response()
         }
         None => (StatusCode::NOT_FOUND, "no source resolved this track").into_response(),
     }
 }
 
-fn mode_label(_m: OutputMode) -> &'static str {
-    // Empty on purpose: the tier already says "16 bit / 44.1 kHz lossless".
-    // A "HI-RES · " prefix leaked a marketing label the listener never asked
-    // for and made the badge read "HI-RES · 16 bit ...".
-    ""
+/// The resolve payload the extension reads.
+///
+/// `tier` carries the quality label, never the internal tier key and never a
+/// provider name or URL. `Resolved::tier` is now a bare "lossless"/"320", so
+/// serialising the struct directly would have shown the listener the word
+/// "lossless" on its own instead of "16 bit / 44.1 kHz Lossless".
+fn public_resolve(res: &Resolved) -> serde_json::Value {
+    serde_json::json!({
+        "tier": res.quality_label(),
+        "codec": res.codec,
+        "bitrate_kbps": res.bitrate_kbps,
+        "bit_depth": res.bit_depth,
+        "sample_rate": res.sample_rate,
+        "size_bytes": res.size_bytes,
+    })
 }
 
 /// Ask Monochrome for the lossless candidate.
@@ -463,6 +468,18 @@ enum PrimeMiss {
     Stalled,
 }
 
+/// How long a lossless body gets to produce its first 64 KB before the play
+/// path gives up on it and reaches for the 320 rung.
+///
+/// This was 3 s, and that is the single reason most tracks fell back to
+/// JioSaavn: Monochrome does serve real `fLaC` (verified 2026-12-06 - HTTP
+/// 206, `fLaC` magic, ~257 KB/s), but ~257 KB/s needs ~250 ms for 64 KB and
+/// the host's own start-up latency routinely eats the rest of a 3 s budget.
+/// Six 3 s attempts then cost 18 s and still ended in AAC. 9 s lets the
+/// lossless body arrive on a slow-but-working host, and the retry loop below
+/// no longer needs six swings at the same URL.
+const PRIME_BUDGET: Duration = Duration::from_millis(9000);
+
 async fn prime_flac_within(
     client: reqwest::Client,
     url: String,
@@ -614,12 +631,12 @@ pub async fn play(
                     title: title.clone(),
                     artist: artist.clone(),
                     codec: "FLAC".into(),
-                    tier: res.tier.clone(),
+                    tier: res.quality_label(),
                     source: "local".into(),
                     bitrate_kbps: 0,
                     duration_ms: duration_ms as u64,
-                    bit_depth: 16,
-                    sample_rate: 44_100,
+                    bit_depth: res.bit_depth,
+                    sample_rate: res.sample_rate,
                 };
                 if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
                     tracing::info!("playback: local file {}", track.path.display());
@@ -628,12 +645,12 @@ pub async fn play(
                         StatusCode::OK,
                         axum::Json(serde_json::json!({
                             "status": "playing",
-                            "tier": res.tier,
+                            "tier": res.quality_label(),
                             "codec": "FLAC",
                             "bitrate_kbps": 0,
                             "source": "local",
-                            "bit_depth": 16,
-                            "sample_rate": 44100,
+                            "bit_depth": res.bit_depth,
+                            "sample_rate": res.sample_rate,
                             "play_seq": seq,
                             "position_ms": position_ms,
                             "pcm_ready": true,
@@ -670,13 +687,13 @@ pub async fn play(
         // tier exists precisely for this case, so resolve it here.
         match crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
             Some(fb) => {
-                tracing::info!("playback: no lossless for {title}, using {}", fb.tier);
+                tracing::info!("playback: no lossless for {title}, using {}", fb.quality_label());
                 let fb_meta = Meta {
                     track_uri: track_uri.clone(),
                     title: title.clone(),
                     artist: artist.clone(),
                     codec: fb.codec.clone(),
-                    tier: fb.tier.clone(),
+                    tier: fb.quality_label(),
                     source: fb.source.clone(),
                     bitrate_kbps: fb.bitrate_kbps,
                     duration_ms: duration_ms as u64,
@@ -714,7 +731,7 @@ pub async fn play(
                                     StatusCode::OK,
                                     axum::Json(serde_json::json!({
                                         "status": "playing",
-                                        "tier": fb.tier,
+                                        "tier": fb.quality_label(),
                                         "codec": fb.codec,
                                         "bitrate_kbps": fb.bitrate_kbps,
                                         "source": "fallback",
@@ -746,7 +763,7 @@ pub async fn play(
     // instead: the listener accepts a few seconds of silence before a track, not
     // a lossy version of it.
     if res.codec != "FLAC" {
-        tracing::info!("playback: {} is lossy, waiting for a lossless copy", res.tier);
+        tracing::info!("playback: {} is lossy, waiting for a lossless copy", res.quality_label());
         let budget = Duration::from_millis(
             std::env::var("LOSSLESS_WAIT_MS")
                 .ok()
@@ -760,17 +777,22 @@ pub async fn play(
         {
             Some(path) => match std::fs::read(&path) {
                 Ok(bytes) => {
+                    // Depth and rate come from the file that was actually
+                    // grabbed, not a hard-coded 16/44.1: a 24-bit Soulseek
+                    // share must read "24 bit / ... Hi-Res Lossless".
+                    let (depth, rate) = crate::library::flac_stream_info(&path).unwrap_or((16, 44_100));
+                    let label = crate::resolver::quality_label(depth, rate, 0);
                     let meta = Meta {
-                    track_uri: track_uri.clone(),
+                        track_uri: track_uri.clone(),
                         title: title.clone(),
                         artist: artist.clone(),
                         codec: "FLAC".into(),
-                        tier: "16 bit / 44.1 kHz Lossless".into(),
+                        tier: label.clone(),
                         source: "library".into(),
                         bitrate_kbps: 0,
                         duration_ms: duration_ms as u64,
-                        bit_depth: 16,
-                        sample_rate: 44_100,
+                        bit_depth: depth,
+                        sample_rate: rate,
                     };
                     if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
                         tracing::info!("playback: grabbed lossless {}", path.display());
@@ -779,12 +801,12 @@ pub async fn play(
                             StatusCode::OK,
                             axum::Json(serde_json::json!({
                                 "status": "playing",
-                                "tier": "16 bit / 44.1 kHz Lossless",
+                                "tier": label,
                                 "codec": "FLAC",
                                 "bitrate_kbps": 0,
                                 "source": "library",
-                                "bit_depth": 16,
-                                "sample_rate": 44100,
+                                "bit_depth": depth,
+                                "sample_rate": rate,
                                 "play_seq": seq,
                                 "position_ms": position_ms,
                                 "waited": true,
@@ -859,7 +881,10 @@ pub async fn play(
     if known_missing {
         tracing::info!("playback: {title} is known to have no lossless body, skipping attempts");
     }
-    let attempts = if known_missing { 1 } else { 6 };
+    // Two swings, not six: the body is the same URL, so a host that has not
+    // produced 64 KB in `PRIME_BUDGET` is not going to produce it on swing 5.
+    // The old six-attempt loop cost 18 s of silence before the 320 rung.
+    let attempts = if known_missing { 1 } else { 2 };
     for attempt in 1..=attempts {
         let dest_try = if attempt == 1 {
             dest.clone()
@@ -874,7 +899,7 @@ pub async fn play(
             st.client.clone(),
             res.url.clone(),
             dest_try,
-            Duration::from_millis(3000),
+            PRIME_BUDGET,
             my_cancel.clone(),
         )
         .await
@@ -936,7 +961,7 @@ pub async fn play(
                             title: title.clone(),
                             artist: artist.clone(),
                             codec: fb.codec.clone(),
-                            tier: fb.tier.clone(),
+                            tier: fb.quality_label(),
                             source: fb.source.clone(),
                             bitrate_kbps: fb.bitrate_kbps,
                             duration_ms: duration_ms as u64,
@@ -946,12 +971,12 @@ pub async fn play(
                         let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
                         let _ = std::fs::remove_file(&fb_dest);
                         if ok {
-                            tracing::info!("playback: falling back to {} for {title}", fb.tier);
+                            tracing::info!("playback: falling back to {} for {title}", fb.quality_label());
                             return (
                                 StatusCode::OK,
                                 axum::Json(serde_json::json!({
                                     "status": "playing",
-                                    "tier": fb.tier,
+                                    "tier": fb.quality_label(),
                                     "codec": fb.codec,
                                     "bitrate_kbps": fb.bitrate_kbps,
                                     "source": "fallback",
@@ -988,7 +1013,7 @@ pub async fn play(
                             title: title.clone(),
                             artist: artist.clone(),
                             codec: fb.codec.clone(),
-                            tier: fb.tier.clone(),
+                            tier: fb.quality_label(),
                             source: fb.source.clone(),
                             bitrate_kbps: fb.bitrate_kbps,
                             duration_ms: duration_ms as u64,
@@ -1001,12 +1026,12 @@ pub async fn play(
                             .is_ok();
                         let _ = std::fs::remove_file(&dest2);
                         if ok {
-                            tracing::info!("playback: late 320 save for {title} ({})", fb.tier);
+                            tracing::info!("playback: late 320 save for {title} ({})", fb.quality_label());
                             return (
                                 StatusCode::OK,
                                 axum::Json(serde_json::json!({
                                     "status": "playing",
-                                    "tier": fb.tier,
+                                    "tier": fb.quality_label(),
                                     "codec": fb.codec,
                                     "bitrate_kbps": fb.bitrate_kbps,
                                     "source": "fallback",
@@ -1048,7 +1073,7 @@ pub async fn play(
         title: title.clone(),
         artist,
         codec: res.codec.clone(),
-        tier: res.tier.clone(),
+        tier: res.quality_label(),
         source: res.source.clone(),
         bitrate_kbps: res.bitrate_kbps,
         duration_ms: duration_ms as u64,
@@ -1093,7 +1118,7 @@ pub async fn play(
         StatusCode::OK,
         axum::Json(serde_json::json!({
             "status": "playing",
-            "tier": res.tier,
+            "tier": res.quality_label(),
             "codec": res.codec,
             "bitrate_kbps": res.bitrate_kbps,
             "source": "lossless",

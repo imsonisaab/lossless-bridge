@@ -364,34 +364,32 @@ impl Library {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
 
         scored.into_iter().next().map(|(_, _, t)| {
-            // Same listener-facing label as every other lossless tier, with
-            // the depth read from the file rather than assumed.
-            let depth = flac_bit_depth(&t.path).unwrap_or(16);
-            let tier = if depth >= 24 {
-                format!("{depth} bit / 44.1 kHz Hi-Res Lossless")
-            } else {
-                format!("{depth} bit / 44.1 kHz Lossless")
-            };
+            // Depth AND sample rate are read from the file's STREAMINFO, so a
+            // 24-bit / 96 kHz share is labelled as exactly that instead of the
+            // old hard-coded 44.1 kHz. The tier key stays "lossless"; the label
+            // is derived from these numbers, never from a provider name.
+            let (depth, rate) = flac_stream_info(&t.path).unwrap_or((16, 44_100));
             let res = Resolved::new(
                 format!("file://{}", t.path.display()),
-                tier,
+                "lossless",
                 "FLAC",
-                1000,
+                0,
                 "library",
             )
-            .with_depth(depth, 44_100);
+            .with_depth(depth, rate);
             (res, t.clone())
         })
     }
 }
 
-/// Read the bit depth out of a FLAC STREAMINFO block.
+/// Read (bits per sample, sample rate) out of a FLAC STREAMINFO block.
 ///
-/// Layout: "fLaC", then metadata blocks; the first is always STREAMINFO whose
-/// body starts at bit 0 with min/max blocksize (32 bits) and then 20 bits of
-/// min/max framesize; bits 20..25 of the 5th byte hold (channels-1) and
-/// bits 25..29 hold (bits_per_sample-1). Reading it beats assuming 24.
-fn flac_bit_depth(path: &Path) -> Option<u8> {
+/// STREAMINFO starts at byte 8 (after "fLaC" and the 4-byte block header). At
+/// file byte 18 the 64-bit field packs sample rate (20 bits), channels-1 (3
+/// bits) and bits-per-sample-1 (5 bits), so both values are read from the same
+/// eight bytes. Anything else (no file, not FLAC, no STREAMINFO) is None and
+/// the caller falls back to 16 / 44.1 rather than inventing Hi-Res.
+pub fn flac_stream_info(path: &Path) -> Option<(u8, u32)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     // 4 ("fLaC") + 4 (block header) + 14 of STREAMINFO reaches byte 21, which
@@ -405,11 +403,16 @@ fn flac_bit_depth(path: &Path) -> Option<u8> {
     if head[4] & 0x7f != 0 {
         return None;
     }
-    // STREAMINFO body starts at byte 8. Bits per sample live in bytes 12-13
-    // of the body: 20+20+... -> the value is (b[12] & 0x01) << 4 | b[13] >> 4.
+    let rate = ((head[18] as u32) << 12) | ((head[19] as u32) << 4) | ((head[20] as u32) >> 4);
     let bps = ((head[20] & 0x01) << 4) | (head[21] >> 4);
-    Some(bps + 1)
+    let depth = bps + 1;
+    if !(4..=32).contains(&depth) {
+        return None;
+    }
+    Some((depth, if rate == 0 { 44_100 } else { rate }))
 }
+
+
 
 fn walkdir_paths(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -850,8 +853,31 @@ mod bit_depth_tests {
         let p24 = dir.join("a24.flac");
         write_flac(&p16, 15);
         write_flac(&p24, 23);
-        assert_eq!(flac_bit_depth(&p16), Some(16));
-        assert_eq!(flac_bit_depth(&p24), Some(24));
+        assert_eq!(flac_stream_info(&p16).map(|(d, _)| d), Some(16));
+        assert_eq!(flac_stream_info(&p24).map(|(d, _)| d), Some(24));
+        // Sample rate comes out of the same packed field: 44_100 was packed in
+        // by write_flac, so a wrong shift would show up here immediately.
+        assert_eq!(flac_stream_info(&p16), Some((16, 44_100)));
+        assert_eq!(flac_stream_info(&p24), Some((24, 44_100)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_a_high_res_sample_rate() {
+        // 96 kHz, 24 bit, stereo: the label must say Hi-Res with the real rate.
+        let dir = std::env::temp_dir().join(format!("lb-bps96-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hi.flac");
+        let mut b = vec![0u8; 34];
+        b[0..4].copy_from_slice(b"fLaC");
+        b[4] = 0x00;
+        let mut acc: u64 = 0;
+        acc |= (96_000u64) << 44;
+        acc |= (1u64) << 41; // stereo
+        acc |= (23u64) << 36; // 24 bit
+        b[18..26].copy_from_slice(&acc.to_be_bytes());
+        std::fs::write(&p, b).unwrap();
+        assert_eq!(flac_stream_info(&p), Some((24, 96_000)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
