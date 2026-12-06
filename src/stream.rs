@@ -55,6 +55,9 @@ pub struct Progress {
     pub written: u64,
     pub done: bool,
     pub failed: Option<String>,
+    /// Set by the reader when it gives up on this spool (timeout / wrong body),
+    /// so the writer stops instead of draining into an unlinked inode.
+    pub cancel: Option<Arc<AtomicBool>>,
     /// First four bytes exactly as the host sent them, captured by the writer.
     ///
     /// Re-opening the `.part` path to check the FLAC magic raced the atomic
@@ -129,8 +132,14 @@ impl Growing {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 // Budget exhausted before PRIME_BYTES arrived: host is too slow
-                // to sustain real-time FLAC playback. Reject so fallback runs.
+                // to sustain real-time FLAC playback. Stop the writer and
+                // remove the partial so it does not drain into an unlinked
+                // inode (P2-3), then reject so fallback runs.
+                if let Some(c) = p.cancel.clone() {
+                    c.store(true, Ordering::SeqCst);
+                }
                 drop(p);
+                let _ = std::fs::remove_file(path);
                 return false;
             }
             let (next, _) = cv
@@ -446,6 +455,15 @@ fn spool_inner(
     let final_path = path.clone();
     let body = Body::Http { client, url };
     let writer_part = part_path.clone();
+    // P2-3: the reader's timeout/wrong-body path flips this so the writer
+    // stops pulling bytes into a file the reader is about to unlink.
+    let cancel_flag: Arc<AtomicBool> = cancel.clone().unwrap_or_default();
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel = Some(cancel_flag.clone());
+    let cancel = Some(cancel_flag);
     // Shared slot the reader inspects to detect a writer that died without
     // marking progress done/failed (see `Growing::read`).
     let writer_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
@@ -509,7 +527,6 @@ fn open_part(incomplete_dir: &Path, part_path: &Path) -> Result<File, String> {
         .write(true)
         .create(true)
         // One unique name per spool: never clobber an existing one.
-        .truncate(false)
         .truncate(true)
         .open(part_path)
         .map_err(|e| format!("temp file: {e}"))
@@ -1147,6 +1164,173 @@ mod fd_isolation {
         assert_eq!(&body[0..10], b"AAAAAAAAAA");
         assert_eq!(&body[10..20], b"BBBBBBBBBB", "tail was overwritten");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Download a whole body with N parallel byte-range connections.
+///
+/// The lossless host throttles EACH connection (~150 KB/s measured), so one
+/// connection cannot keep a 16/44.1 FLAC (176 KB/s) real-time and takes ~10 s
+/// to prime 4 KB. Measured on this host: 1 connection = 157 KB/s, 4 parallel
+/// ranges = 315 KB/s, 8 = blocked. Four workers, each claiming an 8 MB slice,
+/// write with `write_at` so no two share a file offset.
+///
+/// This is the PREFETCH path: it returns only when the file is complete, so the
+/// next track starts from disk instead of from a cold connection.
+pub fn download_ranged(
+    client: reqwest::Client,
+    url: String,
+    dest: PathBuf,
+    cancel: Option<Arc<AtomicBool>>,
+    max_bytes: u64,
+) -> std::result::Result<u64, String> {
+    use std::os::unix::fs::FileExt;
+
+    const WORKERS: usize = 4;
+    const CHUNK: u64 = 8 << 20;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("no runtime: {e}"))?;
+    let head = rt
+        .block_on(async {
+            client
+                .head(&url)
+                .header("User-Agent", crate::USER_AGENT)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+        })
+        .map_err(|e| format!("head: {e}"))?;
+    let ranges_ok = head
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("bytes"))
+        .unwrap_or(false);
+    let total = head
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if !ranges_ok || total == 0 {
+        return Err("host does not support ranges".into());
+    }
+    let total = total.min(max_bytes);
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&dest)
+        .map_err(|e| format!("create: {e}"))?;
+    file.set_len(total).map_err(|e| format!("alloc: {e}"))?;
+    let file = Arc::new(file);
+
+    let next = Arc::new(AtomicU64::new(0));
+    let written = Arc::new(AtomicU64::new(0));
+    let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let mut handles = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let client = client.clone();
+        let url = url.clone();
+        let cancel = cancel.clone();
+        let file = Arc::clone(&file);
+        let next = Arc::clone(&next);
+        let written = Arc::clone(&written);
+        let failure = Arc::clone(&failure);
+        handles.push(std::thread::spawn(move || {
+            loop {
+                if cancelled(&cancel) {
+                    return;
+                }
+                if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    return;
+                }
+                let start = next.fetch_add(CHUNK, Ordering::SeqCst);
+                if start >= total {
+                    return;
+                }
+                let end = (start + CHUNK).min(total) - 1;
+
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("no runtime: {e}"));
+                        return;
+                    }
+                };
+                let got: std::result::Result<u64, String> = rt.block_on(async {
+                    let resp = client
+                        .get(&url)
+                        .header("User-Agent", crate::USER_AGENT)
+                        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                        .timeout(Duration::from_secs(120))
+                        .send()
+                        .await
+                        .map_err(|e| format!("range: {e}"))?;
+                    let code = resp.status();
+                    if !(code.is_success() || code == reqwest::StatusCode::PARTIAL_CONTENT) {
+                        return Err(format!("http {code}"));
+                    }
+                    let mut resp = resp;
+                    let mut offset = start;
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("body: {e}"))? {
+                        file.write_all_at(&chunk, offset)
+                            .map_err(|e| format!("write: {e}"))?;
+                        offset += chunk.len() as u64;
+                        written.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(offset - start)
+                });
+                if let Err(e) = got {
+                    *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    return;
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    if let Some(e) = failure.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e);
+    }
+    if cancelled(&cancel) {
+        let _ = std::fs::remove_file(&dest);
+        return Err("cancelled".into());
+    }
+    Ok(written.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod ranged {
+    use super::*;
+
+    /// The ranged downloader must reject a host with no range support rather
+    /// than silently writing a partial file.
+    #[test]
+    fn no_range_support_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("lb-rng-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("x.m4a");
+        // A URL that returns no Content-Length / Accept-Ranges.
+        let r = download_ranged(
+            reqwest::Client::new(),
+            "https://example.com/not-audio".to_string(),
+            dest.clone(),
+            None,
+            1 << 20,
+        );
+        assert!(r.is_err(), "must refuse a host without ranges");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

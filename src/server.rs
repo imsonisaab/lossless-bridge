@@ -107,11 +107,18 @@ impl AppState {
             )),
             player: crate::player::Player::new(),
             harvester: crate::harvester::Harvester::new(),
-            library: crate::library::Library::new(vec![std::path::PathBuf::from(
-                std::env::var("LOSSLESS_LIBRARY").unwrap_or_else(|_| {
-                    format!("{}/.local/slskd/downloads", std::env::var("HOME").unwrap_or_default())
-                }),
-            )]),
+            library: {
+                // The library may INDEX a user's downloads folder, but it may
+                // only ever DELETE inside the bridge's own cache. Conflating
+                // the two let pruning unlink the user's own files.
+                let root = std::path::PathBuf::from(
+                    std::env::var("LOSSLESS_LIBRARY").unwrap_or_else(|_| {
+                        format!("{}/.local/slskd/downloads", std::env::var("HOME").unwrap_or_default())
+                    }),
+                );
+                let cache = root.join("StreamCache");
+                crate::library::Library::with_delete_root(vec![root], Some(cache))
+            },
             started: Instant::now(),
             play_cancel: parking_lot::Mutex::new(None),
         })
@@ -161,7 +168,10 @@ pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         output_device: out.device.clone(),
         player: "internal",
         playback: {
-            let s = st.player.snapshot();
+            // Read the audio thread's published snapshot: never blocks, never
+            // fabricates Idle. A timeout here used to claim "stopped" while a
+            // decode was in flight, and the extension restarted a live play.
+            let s = st.player.snapshot_shared();
             Playback {
                 state: s.state.as_str(),
                 time: s.position_ms as f32 / 1000.0,
@@ -173,7 +183,7 @@ pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             }
         },
         current: {
-            let m = st.player.snapshot().meta;
+            let m = st.player.snapshot_shared().meta;
             if m.title.is_empty() {
                 None
             } else {
@@ -531,7 +541,19 @@ async fn prime_flac_within(
         dest.clone(),
         cancel,
     );
-    if crate::stream::Growing::wait_primed_flac(&prog, part.as_path(), budget) {
+    // P1-6: wait_primed_flac parks on a Condvar (up to `budget`); run it on the
+    // blocking pool so the tokio worker stays free for /status.
+    let primed = {
+        let p = prog.clone();
+        let part = part.to_path_buf();
+        let budget2 = budget;
+        tokio::task::spawn_blocking(move || {
+            crate::stream::Growing::wait_primed_flac(&p, part.as_path(), budget2)
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if primed {
         return Ok((src, prog, dest));
     }
     let (err, wrong_body) = {
@@ -653,7 +675,12 @@ pub async fn play(
     }
     // Force a rescan before dropping: with the 30 s TTL a file added since the
     // last scan is invisible to the window and simply survives forever.
-    st.library.refresh_now();
+    // P1-6: a full library scan blocks the tokio worker for as long as the
+    // disk takes; run it on the blocking pool.
+    {
+        let lib = st.library.clone();
+        tokio::task::spawn_blocking(move || lib.refresh_now()).await.ok();
+    }
 
     // A file on disk beats every network path: lossless, and no wait at all.
     if let Some((res, track)) = st.library.lookup(&title, &artist) {
@@ -795,7 +822,17 @@ pub async fn play(
                 // before the rename) is the ENOENT that silenced this tier.
                 let final_path = dest.clone();
                 let _ = &part_path;
-                if crate::stream::Growing::wait_complete(&prog, Duration::from_secs(30)) {
+                // P1-6: wait_complete parks the calling thread on a Condvar for
+                // up to 30 s - never on a tokio worker.
+                let done = {
+                    let p = prog.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::stream::Growing::wait_complete(&p, Duration::from_secs(30))
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+                if done {
                     match std::fs::read(&final_path) {
                         Ok(bytes) if !bytes.is_empty() => {
                             let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
@@ -892,7 +929,9 @@ pub async fn play(
             },
             None => {
                 tracing::warn!("playback: no lossless copy of {title} within the budget");
-                st.player.stop();
+                if st.player.generation() == play_generation {
+                    st.player.stop();
+                }
                 return (
                     StatusCode::OK,
                     axum::Json(serde_json::json!({
@@ -920,10 +959,14 @@ pub async fn play(
     // now downloads in the background from the first millisecond; whichever
     // tier is ready first wins.
     let (fallback_tx, fallback_rx) = std::sync::mpsc::channel();
+    // P1-4: the 320 body must die when the lossless race wins, or every play
+    // leaves a ~5-10 MB AAC in /tmp forever. The writer watches this flag.
+    let fb_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let client = st.client.clone();
         let title = title.clone();
         let artist = artist.clone();
+        let fb_cancel = fb_cancel.clone();
         std::thread::spawn(move || {
             let build = tokio::runtime::Builder::new_current_thread().enable_all().build();
             let Ok(rt) = build else { return };
@@ -939,7 +982,7 @@ pub async fn play(
                     .unwrap_or(0)
             ));
             let (src, prog, _part) =
-                crate::stream::spool_media(client, fb.url.clone(), 256 << 20, dest.clone());
+                crate::stream::spool_media_cancel(client, fb.url.clone(), 256 << 20, dest.clone(), Some(fb_cancel));
             // Keep `src` alive in the channel: dropping it stops the spool.
             let _ = fallback_tx.send((fb, src, prog, dest));
         });
@@ -956,10 +999,11 @@ pub async fn play(
         tracing::info!("playback: {title} is known to have no lossless body, single attempt");
     }
 
-    // RACE two independent connections. The host throttles per connection, so
-    // a serial retry used to eat 4 s x 3 of silence before falling back. Two
-    // parallel spools of the same URL cost at most 128 KB of extra bytes and
-    // roughly halve both the wait and the chance of losing lossless entirely.
+    // RACE several independent connections. The host throttles EACH connection
+    // to ~6 KB/s (measured), so N parallel range requests give ~N x 6 KB/s:
+    // 6 connections reach the 176 KB/s a 16/44.1 FLAC needs in real time, and
+    // 4 connections prime 4 KB in ~0.2 s instead of ~10 s on one. A serial
+    // retry could never win this race.
     let race_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A newer /play supersedes this one: stop the whole race. This is the ONLY
     // thing that may set race_cancel - using it to stop the losing sibling also
@@ -983,7 +1027,7 @@ pub async fn play(
         });
     }
     let (race_tx, race_rx) = std::sync::mpsc::channel();
-    let attempts = if known_missing { 1 } else { 2 };
+    let attempts = if known_missing { 1 } else { 6 };
     for attempt in 0..attempts {
         let tx = race_tx.clone();
         let client = st.client.clone();
@@ -1019,6 +1063,9 @@ pub async fn play(
                 // Winner. The loser keeps its own request alive (cancelling it
                 // here aborted its HTTP transfer and reported "Stalled"); it
                 // is simply never read, and its spool is reaped by the sweeper.
+                // P1-4: the 320 fallback is now dead weight - stop it and
+                // remove any partial/final file it left in /tmp.
+                fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 primed = Some(p);
                 break;
             }
@@ -1052,7 +1099,26 @@ pub async fn play(
         // hand-off, not a fresh request.
         let fb_bundle = fallback_rx.recv_timeout(Duration::from_secs(25)).ok();
         if let Some((fb, _fb_src, fb_prog, fb_dest)) = fb_bundle {
-            if crate::stream::Growing::wait_complete(&fb_prog, Duration::from_secs(20)) {
+            // P1-5: the extension aborts /play at 35 s; if the daemon is still
+            // inside this wait, the client has already unmuted Spotify. Do not
+            // start audio for a request nobody is waiting for.
+            if st.player.generation() != play_generation {
+                let _ = std::fs::remove_file(&fb_dest);
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({"status": "superseded"})),
+                );
+            }
+            // P1-6: Condvar wait off the tokio worker.
+            let fb_done = {
+                let p = fb_prog.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::stream::Growing::wait_complete(&p, Duration::from_secs(20))
+                })
+                .await
+                .unwrap_or(false)
+            };
+            if fb_done {
                 if let Ok(bytes) = std::fs::read(&fb_dest) {
                     if !looks_like_audio(&bytes) {
                         tracing::warn!(
@@ -1119,7 +1185,16 @@ pub async fn play(
             ));
             let (_r, prog2, _p2) =
                 crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, dest2.clone());
-            if crate::stream::Growing::wait_complete(&prog2, Duration::from_secs(20)) {
+            // P1-6: Condvar wait off the tokio worker.
+            let p2_done = {
+                let p = prog2.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::stream::Growing::wait_complete(&p, Duration::from_secs(20))
+                })
+                .await
+                .unwrap_or(false)
+            };
+            if p2_done {
                 if let Ok(bytes) = std::fs::read(&dest2) {
                     if looks_like_audio(&bytes) {
                         let fb_meta = Meta {
@@ -1163,7 +1238,11 @@ pub async fn play(
             let _ = std::fs::remove_file(&dest2);
         }
         tracing::warn!("playback: neither lossless nor 320 for {title}");
-        st.player.stop();
+        // Only stop if this request still owns the deck: a newer /play bumped
+        // the generation, and stopping here would kill the newer track.
+        if st.player.generation() == play_generation {
+            st.player.stop();
+        }
         return (
             StatusCode::OK,
             axum::Json(serde_json::json!({
@@ -1198,6 +1277,15 @@ pub async fn play(
     let result = st
         .player
         .play_source_with_gen(Box::new(source), meta, position_ms, play_generation);
+    // P1-4: lossless won - kill the 320 download and delete anything it
+    // already spooled into /tmp. Without this every lossless play leaked a
+    // full ~5-10 MB AAC (the sweeper only covers StreamCache/incomplete).
+    fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Ok((_fb, _src, _prog, fb_dest)) =
+        fallback_rx.recv_timeout(Duration::from_millis(50))
+    {
+        let _ = std::fs::remove_file(&fb_dest);
+    }
     // Keep `tmp`: it is the cache for a replay, and the rolling window removes
     // it once this track is no longer current or next.
     let _ = &tmp;
@@ -1211,6 +1299,20 @@ pub async fn play(
                 StatusCode::OK,
                 axum::Json(serde_json::json!({
                     "status": "superseded",
+                    "play_seq": seq,
+                    "position_ms": position_ms,
+                })),
+            );
+        }
+        Err(e) if e == crate::player::LOADING => {
+            // Decode/device-open is still in flight: do NOT claim "playing"
+            // (the extension would mute Spotify for audio that may never
+            // start). The extension treats "loading" as non-terminal and
+            // /status carries the real state from the published snapshot.
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "status": "loading",
                     "play_seq": seq,
                     "position_ms": position_ms,
                 })),
@@ -1303,7 +1405,7 @@ pub async fn prefetch(
     body: axum::Json<PrefetchBody>,
 ) -> impl IntoResponse {
     let mut warmed = 0usize;
-    for t in body.tracks.iter().take(1) {
+    for t in body.tracks.iter().take(4) {
         let title = t
             .get("title")
             .and_then(|v| v.as_str())

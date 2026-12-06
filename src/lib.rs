@@ -6,9 +6,11 @@
 //! 143-237 ms audio-device probe that the old `do_status()` ran on every 600 ms
 //! poll, and the JioSaavn/AAC tier. Output mode is detected off the request path.
 //!
-//! Every candidate the resolver can produce is lossless: rodio's `mp4` and `mp3`
-//! decoders are disabled so an AAC body can no longer be served as a `.flac`
-//! file, and the only search provider left is Monochrome.
+//! Every candidate the resolver can produce is lossless: the `fLaC` gate in
+//! `stream::finalize` promotes a body only when its first four bytes are the
+//! FLAC magic, so an AAC body can never be served as a `.flac` file. The
+//! JioSaavn 320 tier still exists as a fallback (see `server.rs` / `jiosaavn.rs`),
+//! gated by that magic check rather than by the decoder set.
 
 pub mod harvester;
 pub mod jiosaavn;

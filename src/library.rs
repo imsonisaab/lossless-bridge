@@ -62,14 +62,28 @@ pub struct Library {
     index: RwLock<HashMap<PathBuf, LocalTrack>>,
     roots: Vec<PathBuf>,
     built_at: RwLock<Option<Instant>>,
+    /// The ONLY tree this library may delete from.
+    ///
+    /// The index can include a user's own downloads folder (that is where a
+    /// lossless copy lands), and pruning used to unlink anything outside the
+    /// current/next window - including files the user put there themselves.
+    /// Deletion is now confined to this directory (the bridge's own cache);
+    /// `None` disables deletion entirely.
+    delete_root: Option<PathBuf>,
 }
 
 impl Library {
     pub fn new(roots: Vec<PathBuf>) -> Arc<Self> {
+        Self::with_delete_root(roots, None)
+    }
+
+    /// Build a library that may only delete files under `delete_root`.
+    pub fn with_delete_root(roots: Vec<PathBuf>, delete_root: Option<PathBuf>) -> Arc<Self> {
         let me = Arc::new(Self {
             index: RwLock::new(HashMap::new()),
             roots,
             built_at: RwLock::new(None),
+            delete_root,
         });
         // Scan at construction: the first /play must not race an empty index.
         let warm = Arc::clone(&me);
@@ -124,7 +138,13 @@ impl Library {
     /// A cancelled or stalled Soulseek transfer leaves a partial file behind.
     /// Those are never played and should not sit on the disk for days.
     fn cleanup_partials(&self) {
-        for root in &self.roots {
+        // Only the bridge's own cache tree: `<root>/incomplete` under a user's
+        // downloads folder is not ours to clean.
+        let roots: Vec<PathBuf> = match &self.delete_root {
+            Some(root) => vec![root.clone()],
+            None => return,
+        };
+        for root in &roots {
             let incomplete = root.join("incomplete");
             if !incomplete.exists() {
                 continue;
@@ -185,6 +205,15 @@ impl Library {
         for (_, path, size) in entries {
             if total <= cap {
                 break;
+            }
+            // Same rule as pruning: the index may cover a user's own folder,
+            // so eviction may only remove the bridge's own cache files.
+            let deletable = match &self.delete_root {
+                Some(root) => path.starts_with(root),
+                None => false,
+            };
+            if !deletable {
+                continue;
             }
             if std::fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(size);
@@ -292,10 +321,19 @@ impl Library {
                 .collect()
         };
 
+        // Never delete outside the bridge's own cache tree.
+        let owned = |p: &PathBuf| match &self.delete_root {
+            Some(root) => p.starts_with(root),
+            None => false,
+        };
+
         let mut freed = 0u64;
         let mut removed = 0usize;
         let mut keys = Vec::new();
         for (path, size) in doomed {
+            if !owned(&path) {
+                continue;
+            }
             if std::fs::remove_file(&path).is_ok() {
                 freed += size;
                 removed += 1;
@@ -560,8 +598,30 @@ fn strip_suffixes(s: &str) -> String {
 fn title_tokens(have: &str) -> Vec<String> {
     let stripped = strip_suffixes(have);
     // Leading album numbering: "01 - Kesariya", "12. Kesariya", "07_Track".
-    let trimmed = stripped.trim_start_matches(|c: char| c.is_ascii_digit() || " -_.".contains(c));
+    // P2-7: only strip digits when they are followed by a separator - a bare
+    // leading number is part of the title ("24K Magic", "99 Problems").
+    let trimmed = strip_leading_track_number(&stripped);
     tokens(&normalise(trimmed))
+}
+
+/// Remove a leading track number only when it is followed by a separator.
+fn strip_leading_track_number(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() {
+        return s;
+    }
+    if " -_.".contains(bytes[i] as char) {
+        let mut j = i;
+        while j < bytes.len() && " -_.".contains(bytes[j] as char) {
+            j += 1;
+        }
+        return &s[j..];
+    }
+    s
 }
 
 /// True when every word of the wanted title is present in the candidate.
@@ -624,6 +684,19 @@ fn score(track: &LocalTrack, want_title: &str, want_artist: &str) -> Option<u32>
     // gave an artist, they MUST agree. This stops another artist's same-title
     // track from ever hijacking playback.
     if prefix_artist.is_some() && !want_artist_tokens.is_empty() && !artist_hit {
+        return None;
+    }
+
+    // P2-8: an exact title is not enough on its own. A same-title file by a
+    // different artist must never win just because the filename had no
+    // "Artist - " prefix to disagree with. A numbered file ("01 - Kesariya")
+    // carries no artist either, so it is exempt - the query that asks for a
+    // track by title alone still finds it.
+    let numbered = raw_stem
+        .trim_start_matches(|c: char| c.is_ascii_digit() || " ._".contains(c))
+        != raw_stem
+        && raw_stem.contains(" - ");
+    if prefix_artist.is_none() && !numbered && have_title != want && !want_artist_tokens.is_empty() && !artist_hit {
         return None;
     }
 
@@ -709,7 +782,7 @@ mod tests {
         write_flac(&dir, "Tum Hi Ho.flac", 3600);
         write_flac(&dir, "Kesariya.flac", 3600);
 
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         let removed = lib.retain_only(&["Tum Hi Ho".to_string(), "Agar Tum Saath Ho".to_string()]);
@@ -729,7 +802,7 @@ mod tests {
         // mtime == now: a download is landing on this file right now.
         write_flac(&dir, "Still Downloading.flac", 0);
         write_flac(&dir, "Old Track.flac", 3600);
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         let removed = lib.retain_only(&["Something Else".to_string()]);
@@ -743,7 +816,7 @@ mod tests {
         let dir = tmp_dir("exact");
         write_flac(&dir, "Tum Hi Ho.flac", 3600);
         write_flac(&dir, "Tum Hi Ho (Reprise).flac", 3600);
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -759,7 +832,7 @@ mod tests {
     fn lookup_rejects_a_version_token_the_query_did_not_ask_for() {
         let dir = tmp_dir("remix");
         write_flac(&dir, "Tum Hi Ho (Remix).flac", 3600);
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         assert!(lib.lookup("Tum Hi Ho", "Arijit Singh").is_none(), "a remix is not the song");
@@ -769,7 +842,7 @@ mod tests {
     fn lookup_matches_a_numbered_file_for_a_from_suffixed_title() {
         let dir = tmp_dir("from");
         write_flac(&dir, "01 - Kesariya.flac", 3600);
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         let (_, track) = lib
@@ -788,7 +861,7 @@ mod tests {
         let current = write_flac(&dir, "!!!.flac", 3600);
         write_flac(&dir, "Kesariya.flac", 3600);
         write_flac(&dir, "Old Track.flac", 3600);
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         // keep[0] = "!!!" normalises to empty. Plain retain_only (the real
@@ -817,7 +890,7 @@ mod tests {
         let sub = dir.join("disc2");
         std::fs::create_dir_all(&sub).unwrap();
         write_flac(&sub, "Kesariya.flac", 3600);
-        let lib = Library::new(vec![dir.clone()]);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
         lib.refresh_now();
 
         // Tie broken by PathBuf sort, not HashMap order: same winner every call.
@@ -893,6 +966,62 @@ mod bit_depth_tests {
         b[18..26].copy_from_slice(&acc.to_be_bytes());
         std::fs::write(&p, b).unwrap();
         assert_eq!(flac_stream_info(&p), Some((24, 96_000)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod delete_scope {
+    use super::*;
+
+    fn track(path: &Path, size: u64) -> LocalTrack {
+        LocalTrack {
+            path: path.to_path_buf(),
+            size,
+        }
+    }
+
+    /// The P0: pruning must never delete a file outside the bridge's cache.
+    #[test]
+    fn pruning_leaves_user_files_alone() {
+        let dir = std::env::temp_dir().join(format!("lb-del-{}", std::process::id()));
+        let user = dir.join("downloads");
+        let cache = user.join("StreamCache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let mine = cache.join("Mine.flac");
+        let theirs = user.join("MyOwn.flac");
+        std::fs::write(&mine, b"x").unwrap();
+        std::fs::write(&theirs, b"y").unwrap();
+
+        let lib = Library::with_delete_root(vec![user.clone()], Some(cache.clone()));
+        {
+            let mut idx = lib.index.write();
+            idx.insert(mine.clone(), track(&mine, 1));
+            idx.insert(theirs.clone(), track(&theirs, 1));
+        }
+        // Keep only "Mine": the user's file is outside the window.
+        lib.retain_only(&["Mine".to_string()]);
+
+        assert!(theirs.exists(), "a user file was deleted by pruning");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no delete root configured, nothing is ever deleted.
+    #[test]
+    fn no_delete_root_means_no_deletion() {
+        let dir = std::env::temp_dir().join(format!("lb-del2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.flac");
+        std::fs::write(&f, b"x").unwrap();
+
+        let lib = Library::new(vec![dir.clone()]);
+        {
+            let mut idx = lib.index.write();
+            idx.insert(f.clone(), track(&f, 1));
+        }
+        lib.retain_only(&["Something Else".to_string()]);
+        assert!(f.exists(), "deleted with no delete root configured");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

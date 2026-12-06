@@ -22,6 +22,12 @@ use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 /// Ack value for a Play that a newer one displaced.
 pub const SUPERSEDED: &str = "superseded";
 
+/// Ack value for a Play whose decode/device-open has not finished yet.
+///
+/// The request is still in flight; `/status` reports the real terminal state
+/// from the audio thread's published snapshot.
+pub const LOADING: &str = "loading";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -105,9 +111,42 @@ pub struct Snapshot {
     pub meta: Meta,
 }
 
+/// The audio thread's last known state, published after every command.
+///
+/// `/status` reads this instead of round-tripping a `Cmd::Snapshot` with a
+/// timeout: a timeout used to fabricate `Idle`, which the extension read as
+/// "playback stopped" and restarted a healthy in-flight play.
+#[derive(Debug, Clone)]
+pub struct SharedSnapshot {
+    inner: Arc<parking_lot::RwLock<Snapshot>>,
+}
+
+impl SharedSnapshot {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(parking_lot::RwLock::new(Snapshot {
+                state: State::Idle,
+                position_ms: 0,
+                volume: 1.0,
+                meta: Meta::default(),
+            })),
+        }
+    }
+
+    fn publish(&self, s: Snapshot) {
+        *self.inner.write() = s;
+    }
+
+    /// Never blocks on the audio thread: a stale value is reported as-is.
+    pub fn read(&self) -> Snapshot {
+        self.inner.read().clone()
+    }
+}
+
 pub struct Player {
     tx: Mutex<Sender<Cmd>>,
     generation: Arc<AtomicU64>,
+    shared: SharedSnapshot,
 }
 
 impl Player {
@@ -118,9 +157,11 @@ impl Player {
         // superseded ones) read the same atomic, so they cannot drift.
         let generation = Arc::new(AtomicU64::new(0));
         let thread_generation = Arc::clone(&generation);
+        let shared = SharedSnapshot::new();
+        let thread_shared = shared.clone();
         if let Err(e) = thread::Builder::new()
             .name("lossless-audio".into())
-            .spawn(move || audio_thread(rx, thread_generation))
+            .spawn(move || audio_thread(rx, thread_generation, thread_shared))
         {
             // Without a thread every send fails; say so loudly at startup
             // rather than letting each play time out into "success".
@@ -130,6 +171,7 @@ impl Player {
         Arc::new(Self {
             tx: Mutex::new(tx),
             generation,
+            shared,
         })
     }
 
@@ -232,7 +274,10 @@ impl Player {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err("audio thread is gone".to_string())
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            // Timeout is NOT success: the decode/device-open may still fail, and
+            // the extension has already muted Spotify. Report a non-terminal
+            // "loading" the extension understands; /status carries the real state.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(LOADING.to_string()),
         }
     }
 
@@ -275,6 +320,12 @@ impl Player {
                 volume: 1.0,
                 meta: Meta::default(),
             })
+    }
+
+    /// The audio thread's last published state. Never blocks, never invents
+    /// `Idle`: `/status` must not claim "stopped" while a decode is in flight.
+    pub fn snapshot_shared(&self) -> Snapshot {
+        self.shared.read()
     }
 }
 
@@ -327,13 +378,30 @@ fn open_stream() -> Result<OutputStream, String> {
 /// `generation` is the shared staleness counter. A `Play` stamped with a value
 /// below the current generation has been superseded (a `stop` or newer request
 /// bumped it) and must not reach the device.
-fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
+fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: SharedSnapshot) {
     let mut stream: Option<OutputStream> = None;
     let mut sink: Option<Sink> = None;
     let mut state = State::Idle;
     let mut meta = Meta::default();
     let mut volume = 1.0f32;
     let mut scale = 1.0f32;
+
+    // Publish helper: /status reads this without touching the audio thread.
+    macro_rules! publish {
+        () => {{
+            let empty = sink.as_ref().is_some_and(|s| s.empty());
+            let settled = settle(state, empty);
+            shared.publish(Snapshot {
+                state: settled,
+                position_ms: sink
+                    .as_ref()
+                    .map(|s| s.get_pos().as_millis() as u64)
+                    .unwrap_or(0),
+                volume,
+                meta: meta.clone(),
+            });
+        }};
+    }
 
     // `while let Ok(..)` ends the loop the moment every sender is dropped, so a
     // dead handle shuts the thread down cleanly instead of spinning.
@@ -394,11 +462,13 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                     sink = Some(s);
                     state = State::Playing;
                     meta = m;
+                    publish!();
                     Ok(())
                 })();
                 if let Err(e) = &result {
                     tracing::warn!("playback failed: {e}");
                 }
+                publish!();
                 let _ = ack.send(result);
             }
             Cmd::Pause => {
@@ -406,12 +476,14 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                     s.pause();
                     state = State::Paused;
                 }
+                publish!();
             }
             Cmd::Resume => {
                 if let Some(s) = sink.as_ref() {
                     s.play();
                     state = State::Playing;
                 }
+                publish!();
             }
             Cmd::Stop => {
                 if let Some(s) = sink.take() {
@@ -419,40 +491,35 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                 }
                 state = State::Idle;
                 meta = Meta::default();
+                publish!();
             }
             Cmd::Volume(v) => {
                 volume = v.clamp(0.0, 1.0);
                 if let Some(s) = sink.as_ref() {
                     s.set_volume(volume * scale);
                 }
+                publish!();
             }
             Cmd::Scale(v) => {
                 scale = v.clamp(0.0, 1.0);
                 if let Some(s) = sink.as_ref() {
                     s.set_volume(volume * scale);
                 }
+                publish!();
             }
             Cmd::Seek(ms) => {
                 if let Some(s) = sink.as_ref() {
                     let _ = s.try_seek(Duration::from_millis(ms));
                 }
+                publish!();
             }
             Cmd::Snapshot(tx) => {
                 // A sink that has played out its source keeps reporting
                 // "playing" forever. The extension trusts that state to keep
                 // Spotify muted, so a dead stream became minutes of silence.
                 // Report what is actually audible instead.
-                let empty = sink.as_ref().is_some_and(|s| s.empty());
-                state = settle(state, empty);
-                let _ = tx.send(Snapshot {
-                    state,
-                    position_ms: sink
-                        .as_ref()
-                        .map(|s| s.get_pos().as_millis() as u64)
-                        .unwrap_or(0),
-                    volume,
-                    meta: meta.clone(),
-                });
+                publish!();
+                let _ = tx.send(shared.read());
             }
         }
     }

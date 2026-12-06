@@ -50,6 +50,11 @@ pub fn decrypt_media_url(enc_b64: &str) -> Option<String> {
     if pad == 0 || pad > 8 || pad > plain.len() {
         return None;
     }
+    // P2-11: verify every pad byte, not just the length - a corrupt payload
+    // can otherwise decrypt to a garbage URL that still starts with "http".
+    if !plain[plain.len() - pad..].iter().all(|&b| b as usize == pad) {
+        return None;
+    }
     plain.truncate(plain.len() - pad);
 
     let url = String::from_utf8_lossy(&plain);

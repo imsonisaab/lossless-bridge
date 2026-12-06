@@ -366,7 +366,12 @@ impl Harvester {
         self.harvest(title.to_string(), artist.to_string());
         let deadline = std::time::Instant::now() + budget;
         while std::time::Instant::now() < deadline {
-            library.refresh_now();
+            // P1-6: a full library scan blocks the worker; keep it off the
+            // async runtime.
+            {
+                let lib = library.clone();
+                tokio::task::spawn_blocking(move || lib.refresh_now()).await.ok();
+            }
             if let Some((_, t)) = library.lookup(title, artist) {
                 return Some(t.path);
             }
