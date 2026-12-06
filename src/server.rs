@@ -389,23 +389,26 @@ fn looks_like_audio(bytes: &[u8]) -> bool {
 /// Titles the host has confirmed it cannot serve losslessly, with the time we
 /// learned it. Bounded (entries expire) so a catalogue that gains a recording
 /// later is picked up again.
-static NO_LOSSLESS: once_cell::sync::Lazy<parking_lot::Mutex<Vec<(String, std::time::Instant)>>> =
-    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(Vec::new()));
+static NO_LOSSLESS: once_cell::sync::Lazy<
+    parking_lot::Mutex<Vec<(String, std::time::Instant, Duration)>>,
+> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(Vec::new()));
 
-/// How long a "no lossless body" verdict is trusted.
-const NO_LOSSLESS_TTL: Duration = Duration::from_secs(30 * 60);
+/// A body the host actively refused is not coming back soon.
+const NO_LOSSLESS_TTL_WRONG_BODY: Duration = Duration::from_secs(30 * 60);
+/// A stall may just be a bad minute on the host: forget it sooner.
+const NO_LOSSLESS_TTL_STALLED: Duration = Duration::from_secs(10 * 60);
 
 fn no_lossless_key(title: &str, artist: &str) -> String {
     format!("{}|{}", title.trim().to_lowercase(), artist.trim().to_lowercase())
 }
 
-fn mark_no_lossless(title: &str, artist: &str) {
+fn mark_no_lossless(title: &str, artist: &str, ttl: Duration) {
     let key = no_lossless_key(title, artist);
     let mut list = NO_LOSSLESS.lock();
     let now = std::time::Instant::now();
-    list.retain(|(_, at)| now.duration_since(*at) < NO_LOSSLESS_TTL);
-    if !list.iter().any(|(k, _)| *k == key) {
-        list.push((key, now));
+    list.retain(|(_, at, t)| now.duration_since(*at) < *t);
+    if !list.iter().any(|(k, _, _)| *k == key) {
+        list.push((key, now, ttl));
     }
 }
 
@@ -413,8 +416,8 @@ fn is_known_no_lossless(title: &str, artist: &str) -> bool {
     let key = no_lossless_key(title, artist);
     let now = std::time::Instant::now();
     let mut list = NO_LOSSLESS.lock();
-    list.retain(|(_, at)| now.duration_since(*at) < NO_LOSSLESS_TTL);
-    list.iter().any(|(k, _)| *k == key)
+    list.retain(|(_, at, t)| now.duration_since(*at) < *t);
+    list.iter().any(|(k, _, _)| *k == key)
 }
 
 /// Where a streamed FLAC lands: one stable path per title so a prefetch and a
@@ -856,9 +859,18 @@ pub async fn play(
     // The host is telling us, six times, that it does not have this recording.
     // Remember that for a while so the next play of the same title goes
     // straight to 320 instead of spending another 18 s proving it again.
-    if primed.is_none() && all_wrong_body {
-        mark_no_lossless(&title, &artist);
-        tracing::info!("playback: {title} has no lossless body on this host (cached)");
+    if primed.is_none() {
+        let ttl = if all_wrong_body {
+            NO_LOSSLESS_TTL_WRONG_BODY
+        } else {
+            NO_LOSSLESS_TTL_STALLED
+        };
+        mark_no_lossless(&title, &artist, ttl);
+        tracing::info!(
+            "playback: no lossless for {title} after {attempts} attempt(s) ({}) — cached {}s",
+            if all_wrong_body { "host refused" } else { "stalled" },
+            ttl.as_secs()
+        );
     }
     let Some((source, _progress, tmp)) = primed else {
         // Lossless did not prime in time. The 320 body has been downloading
@@ -919,9 +931,66 @@ pub async fn play(
             }
             let _ = std::fs::remove_file(&fb_dest);
         }
+        // Last chance: the prefetched bundle may be missing or not audio
+        // (a transient host page). Ask JioSaavn once more, inline.
+        if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await
+        {
+            let dest2 = std::env::temp_dir().join(format!(
+                "lossless-fb2-{}-{}.m4a",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let (_r, prog2, _p2) =
+                crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, dest2.clone());
+            if crate::stream::Growing::wait_complete(&prog2, Duration::from_secs(20)) {
+                if let Ok(bytes) = std::fs::read(&dest2) {
+                    if looks_like_audio(&bytes) {
+                        let fb_meta = Meta {
+                            track_uri: track_uri.clone(),
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            codec: fb.codec.clone(),
+                            tier: fb.tier.clone(),
+                            source: fb.source.clone(),
+                            bitrate_kbps: fb.bitrate_kbps,
+                            duration_ms: duration_ms as u64,
+                            bit_depth: 0,
+                            sample_rate: 44_100,
+                        };
+                        let ok = st
+                            .player
+                            .play_with_gen(bytes, fb_meta, position_ms, play_generation)
+                            .is_ok();
+                        let _ = std::fs::remove_file(&dest2);
+                        if ok {
+                            tracing::info!("playback: late 320 save for {title} ({})", fb.tier);
+                            return (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "status": "playing",
+                                    "tier": fb.tier,
+                                    "codec": fb.codec,
+                                    "bitrate_kbps": fb.bitrate_kbps,
+                                    "source": "fallback",
+                                    "play_seq": seq,
+                                    "position_ms": position_ms,
+                                    "fallback": true,
+                                })),
+                            );
+                        }
+                    } else {
+                        tracing::warn!("playback: late 320 body for {title} was not audio");
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&dest2);
+        }
         tracing::warn!("playback: neither lossless nor 320 for {title}");
         return (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::OK,
             axum::Json(serde_json::json!({
                 "status": "error",
                 "error": "no lossless or 320 source",
