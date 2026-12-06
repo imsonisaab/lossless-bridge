@@ -455,6 +455,39 @@ fn stream_cache_path(title: &str) -> std::path::PathBuf {
     ))
 }
 
+/// A fully-downloaded FLAC from an earlier play or a prefetch, verified against
+/// the track that was actually asked for.
+///
+/// `spool_inner` always fetches, so before this check existed the warm path was
+/// pure waste: it downloaded the next track and `/play` then downloaded the
+/// same body all over again. On a host that needs 10 s to produce its first
+/// 64 KB that is the difference between an instant lossless start and a 320
+/// fallback the listener never asked for.
+fn warm_cached_flac(title: &str, duration_ms: u32) -> Option<(Vec<u8>, u8, u32)> {
+    let path = stream_cache_path(title);
+    let bytes = std::fs::read(&path).ok()?;
+    // Too small to be a real song, or not a FLAC at all: a partial must never
+    // be played, it is the "isomp4 overread" class of silence in another dress.
+    if bytes.len() < 4096 || !bytes.starts_with(b"fLaC") {
+        return None;
+    }
+    let (depth, rate) = crate::library::flac_stream_info(&path).unwrap_or((16, 44_100));
+    if duration_ms > 0 && rate > 0 {
+        // Same title is not the same recording. STREAMINFO's sample count is
+        // the cheapest offline identity check there is, and 30 s is the same
+        // drift the resolver allows for a candidate.
+        if let Some(total) = crate::library::flac_total_samples(&bytes) {
+            if total > 0 {
+                let actual_ms = (total as f64 / rate as f64 * 1000.0) as i64;
+                if (actual_ms - duration_ms as i64).abs() > 30_000 {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((bytes, depth, rate))
+}
+
 /// Spool a lossless stream and wait until it carries a real FLAC header.
 ///
 /// Returns `None` (and cleans up the partial) when the host sent an error body
@@ -478,7 +511,7 @@ enum PrimeMiss {
 /// Six 3 s attempts then cost 18 s and still ended in AAC. 9 s lets the
 /// lossless body arrive on a slow-but-working host, and the retry loop below
 /// no longer needs six swings at the same URL.
-const PRIME_BUDGET: Duration = Duration::from_millis(4000);
+const PRIME_BUDGET: Duration = Duration::from_millis(8000);
 
 async fn prime_flac_within(
     client: reqwest::Client,
@@ -879,46 +912,83 @@ pub async fn play(
     let mut all_wrong_body = true;
     let known_missing = is_known_no_lossless(&title, &artist);
     if known_missing {
-        tracing::info!("playback: {title} is known to have no lossless body, skipping attempts");
+        tracing::info!("playback: {title} is known to have no lossless body, single attempt");
     }
-    // Three short swings. A healthy stream primes 64 KB in well under a second
-    // even at the host's measured 85-220 KB/s, so a 4 s budget only ever helps a
-    // stalled connection - and more, shorter swings beat two long ones.
-    let attempts = if known_missing { 1 } else { 3 };
-    for attempt in 1..=attempts {
-        let dest_try = if attempt == 1 {
+
+    // RACE two independent connections. The host throttles per connection, so
+    // a serial retry used to eat 4 s x 3 of silence before falling back. Two
+    // parallel spools of the same URL cost at most 128 KB of extra bytes and
+    // roughly halve both the wait and the chance of losing lossless entirely.
+    let race_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A newer /play supersedes this one too: watch the request token as well
+    // as the race's own cancel flag.
+    {
+        let my_cancel = my_cancel.clone();
+        let race_cancel = race_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                if my_cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+                    race_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                if race_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+    let (race_tx, race_rx) = std::sync::mpsc::channel();
+    let attempts = if known_missing { 1 } else { 2 };
+    for attempt in 0..attempts {
+        let tx = race_tx.clone();
+        let client = st.client.clone();
+        let url = res.url.clone();
+        let cancel = race_cancel.clone();
+        let dest_try = if attempt == 0 {
             dest.clone()
         } else {
             dest.with_file_name(format!(
-                "{}-retry{}.flac",
+                "{}-race{}.flac",
                 dest.file_stem().and_then(|s| s.to_str()).unwrap_or("track"),
                 attempt
             ))
         };
-        match prime_flac_within(
-            st.client.clone(),
-            res.url.clone(),
-            dest_try,
-            PRIME_BUDGET,
-            my_cancel.clone(),
-        )
-        .await
-        {
-            Ok(p) => {
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            let r = rt.block_on(prime_flac_within(
+                client,
+                url,
+                dest_try,
+                PRIME_BUDGET,
+                Some(cancel),
+            ));
+            let _ = tx.send(r);
+        });
+    }
+    for _ in 0..attempts {
+        match race_rx.recv_timeout(Duration::from_millis(10000)) {
+            Ok(Ok(p)) => {
                 primed = Some(p);
+                // Winner: stop the loser rather than let it download a body
+                // nobody will play.
+                race_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
-            Err(miss) => {
+            Ok(Err(miss)) => {
                 if miss != PrimeMiss::WrongBody {
                     all_wrong_body = false;
                 }
-                tracing::info!("playback: lossless attempt {attempt} missed for {title} ({miss:?})");
+                tracing::info!("playback: lossless race attempt missed for {title} ({miss:?})");
             }
+            Err(_) => break,
         }
     }
-    // The host is telling us, six times, that it does not have this recording.
-    // Remember that for a while so the next play of the same title goes
-    // straight to 320 instead of spending another 18 s proving it again.
+
+    // Cache every total failure so the next play does not pay for it again.
     if primed.is_none() {
         let ttl = if all_wrong_body {
             NO_LOSSLESS_TTL_WRONG_BODY

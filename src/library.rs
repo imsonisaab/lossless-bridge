@@ -389,6 +389,21 @@ impl Library {
 /// bits) and bits-per-sample-1 (5 bits), so both values are read from the same
 /// eight bytes. Anything else (no file, not FLAC, no STREAMINFO) is None and
 /// the caller falls back to 16 / 44.1 rather than inventing Hi-Res.
+/// Total samples, from the same packed 64-bit STREAMINFO field.
+///
+/// The 64 bits at file offset 18 are sample rate (20), channels-1 (3),
+/// bits-per-sample-1 (5) and total samples (36), so the sample count is just
+/// the low 36 bits. Used to prove a cached file is the recording that was
+/// asked for before playing it: same title is not enough on its own.
+pub fn flac_total_samples(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 26 || &bytes[0..4] != b"fLaC" || bytes[4] & 0x7f != 0 {
+        return None;
+    }
+    let mut acc = [0u8; 8];
+    acc.copy_from_slice(&bytes[18..26]);
+    Some(u64::from_be_bytes(acc) & 0xF_FFFF_FFFF)
+}
+
 pub fn flac_stream_info(path: &Path) -> Option<(u8, u32)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
