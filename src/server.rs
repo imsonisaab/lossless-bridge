@@ -1112,6 +1112,11 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 
+/// How long an untouched `.part` may live. A 65 MB FLAC at the host's measured
+/// 85 KB/s takes ~13 minutes, so the window must stay well above that or the
+/// sweeper would delete a spool that is still streaming.
+const SPOOL_MAX_AGE: Duration = Duration::from_secs(45 * 60);
+
 /// Delete abandoned `.part` spools.
 ///
 /// A stream that is played from a Growing reader never promotes when the sink
@@ -1148,14 +1153,14 @@ pub async fn serve(port: u16) -> anyhow::Result<()> {
     let state = AppState::new();
     // One sweep at boot, then every five minutes. Startup covers the mess a
     // previous run left behind; the loop covers long sessions.
-    let swept = sweep_incomplete(Duration::from_secs(900));
+    let swept = sweep_incomplete(SPOOL_MAX_AGE);
     if swept > 0 {
         tracing::info!("spool: removed {swept} abandoned .part file(s)");
     }
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
-            sweep_incomplete(Duration::from_secs(900));
+            sweep_incomplete(SPOOL_MAX_AGE);
         }
     });
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
