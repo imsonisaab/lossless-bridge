@@ -58,7 +58,7 @@ impl Default for OutputState {
     }
 }
 
-struct CacheKey(String);
+pub struct CacheKey(pub String);
 
 impl std::hash::Hash for CacheKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -73,7 +73,7 @@ impl PartialEq for CacheKey {
 impl Eq for CacheKey {}
 
 #[derive(Clone)]
-struct Cached {
+pub struct Cached {
     at: Instant,
     res: Resolved,
 }
@@ -309,7 +309,11 @@ pub struct PlayBody {
     position_ms: Option<u64>,
     #[serde(default)]
     play_seq: Option<u64>,
+    /// Accepted from the extension and intentionally unused: rodio plays one
+    /// sink at a time and a real crossfade needs two. Kept so the JSON body the
+    /// extension sends still deserialises.
     #[serde(default)]
+    #[allow(dead_code)]
     crossfade_ms: Option<u64>,
     /// Spotify's track URI (spotify:track:...). Echoed back in /status so the
     /// extension's sameUri check can succeed.

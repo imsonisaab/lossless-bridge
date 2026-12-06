@@ -63,6 +63,8 @@ pub struct Growing {
     /// file is touched, so a reader never needs a handle that could not be
     /// opened (disk full) - and no `expect` is left to abort the process.
     file: Option<File>,
+    /// Where this body is being written. Exposed through `path()` so a caller
+    /// can report it without re-deriving the naming rule.
     path: PathBuf,
     shared: Arc<(Mutex<Progress>, Condvar)>,
     pos: u64,
@@ -74,6 +76,11 @@ pub struct Growing {
 }
 
 impl Growing {
+    /// The path this body is being written to (final path, not the `.part`).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Wait until PRIME_BYTES have arrived (or the stream finished) AND the
     /// first four bytes are `fLaC`.
     ///

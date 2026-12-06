@@ -42,16 +42,17 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("sources: {} mirror(s)", bases.len());
 
     // Keep the mirror list warm without ever touching the request path.
+    //
+    // `refresh_sources` rewrites the cache file that `SOURCES` reads, so the
+    // refreshed list is already live for the next resolve; this task only has
+    // to trigger it on a timer.
     {
-        let bases = bases.clone();
         tokio::spawn(async move {
-            let mut bases = bases;
             loop {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 let fresh = lossless_core::refresh_sources(&sources_path);
                 if !fresh.is_empty() {
-                    bases = fresh;
-                    tracing::info!("sources: refreshed");
+                    tracing::info!("sources: refreshed ({} mirror(s))", fresh.len());
                 }
             }
         });
