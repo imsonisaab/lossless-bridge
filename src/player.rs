@@ -19,6 +19,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 
+/// Ack value for a Play that a newer one displaced.
+pub const SUPERSEDED: &str = "superseded";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -248,6 +251,27 @@ impl Player {
     }
 }
 
+/// Does the cached stream still point at the default output?
+///
+/// rodio exposes the sink, not the device list, so the cheapest honest probe is
+/// "can we still open the default stream?". A queued play is exactly the moment
+/// it is safe to find out: reopening is cheap and the old sink is about to be
+/// replaced anyway. If the probe fails we keep the existing stream (a transient
+/// failure must not kill a working one) and let the caller's own
+/// `open_stream()` retry path handle a real loss.
+fn device_still_default(current: &Option<OutputStream>) -> bool {
+    if current.is_none() {
+        return false;
+    }
+    match OutputStreamBuilder::open_default_stream() {
+        Ok(probe) => {
+            drop(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// A sink with nothing left to play is not "playing", whatever flag got us
 /// here: the extension uses this state to decide whether Spotify stays muted.
 fn settle(state: State, sink_empty: bool) -> State {
@@ -292,7 +316,10 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                 // Superseded before we even looked at it: drop it, but still ack
                 // so the caller is never left waiting on a silent receiver.
                 if gen < generation.load(Ordering::SeqCst) {
-                    let _ = ack.send(Ok(()));
+                    // Report it as superseded, not success: the HTTP layer maps
+                    // this to {"status":"superseded"} and the extension knows
+                    // another play owns the deck.
+                    let _ = ack.send(Err(SUPERSEDED.to_string()));
                     continue;
                 }
                 let result = (|| -> Result<(), String> {
@@ -301,6 +328,25 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>) {
                     // Re-open on a dead or missing device: unplugging
                     // headphones or a CoreAudio change used to leave audio
                     // dead until the daemon restarted.
+                    if stream.is_none() {
+                        stream = Some(open_stream()?);
+                    }
+                    // `Decoder::try_from` can block for seconds on a growing
+                    // source; a Stop or newer Play may have landed meanwhile.
+                    if gen < generation.load(Ordering::SeqCst) {
+                        return Err(SUPERSEDED.to_string());
+                    }
+                    // Re-open the device when the old stream is dead or the
+                    // default output changed (headphone unplug, CoreAudio
+                    // switch). Caching the first OutputStream forever left the
+                    // sink non-empty and the listener in silence until restart.
+                    if stream.is_some() && !device_still_default(&stream) {
+                        tracing::info!("audio device changed: reopening the output stream");
+                        if let Some(old) = sink.take() {
+                            old.stop();
+                        }
+                        stream = None;
+                    }
                     if stream.is_none() {
                         stream = Some(open_stream()?);
                     }

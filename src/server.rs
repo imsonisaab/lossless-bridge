@@ -767,6 +767,7 @@ pub async fn play(
             },
             None => {
                 tracing::warn!("playback: no lossless copy of {title} within the budget");
+                st.player.stop();
                 return (
                     StatusCode::OK,
                     axum::Json(serde_json::json!({
@@ -993,6 +994,7 @@ pub async fn play(
             let _ = std::fs::remove_file(&dest2);
         }
         tracing::warn!("playback: neither lossless nor 320 for {title}");
+        st.player.stop();
         return (
             StatusCode::OK,
             axum::Json(serde_json::json!({
@@ -1032,6 +1034,19 @@ pub async fn play(
     let _ = &tmp;
     match result {
         Ok(()) => {}
+        Err(e) if e == crate::player::SUPERSEDED => {
+            // A newer /play took the deck while this one was decoding. Say so
+            // instead of "playing": the extension must not keep Spotify muted
+            // for audio that was never started.
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "status": "superseded",
+                    "play_seq": seq,
+                    "position_ms": position_ms,
+                })),
+            );
+        }
         Err(e) => {
             return (
                 StatusCode::OK,
