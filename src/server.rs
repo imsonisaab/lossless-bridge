@@ -478,7 +478,7 @@ enum PrimeMiss {
 /// Six 3 s attempts then cost 18 s and still ended in AAC. 9 s lets the
 /// lossless body arrive on a slow-but-working host, and the retry loop below
 /// no longer needs six swings at the same URL.
-const PRIME_BUDGET: Duration = Duration::from_millis(9000);
+const PRIME_BUDGET: Duration = Duration::from_millis(4000);
 
 async fn prime_flac_within(
     client: reqwest::Client,
@@ -881,10 +881,10 @@ pub async fn play(
     if known_missing {
         tracing::info!("playback: {title} is known to have no lossless body, skipping attempts");
     }
-    // Two swings, not six: the body is the same URL, so a host that has not
-    // produced 64 KB in `PRIME_BUDGET` is not going to produce it on swing 5.
-    // The old six-attempt loop cost 18 s of silence before the 320 rung.
-    let attempts = if known_missing { 1 } else { 2 };
+    // Three short swings. A healthy stream primes 64 KB in well under a second
+    // even at the host's measured 85-220 KB/s, so a 4 s budget only ever helps a
+    // stalled connection - and more, shorter swings beat two long ones.
+    let attempts = if known_missing { 1 } else { 3 };
     for attempt in 1..=attempts {
         let dest_try = if attempt == 1 {
             dest.clone()
