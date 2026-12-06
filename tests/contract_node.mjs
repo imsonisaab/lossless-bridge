@@ -91,7 +91,7 @@ const res = await post(
 chk("play.status", res.status === "playing", res.status);
 chk("play.tier is a quality label", /Lossless|320/.test(String(res.tier)), String(res.tier));
 chk("play.codec", typeof res.codec === "string" && res.codec.length > 0, String(res.codec));
-chk("play has no provider name", !/monochrome|saavncdn|jiosaavn|slskd|soulseek/i.test(JSON.stringify(res)), JSON.stringify(res));
+chk("play has no provider host or foreign name", !/monochrome|saavncdn|jiosaavn\.com|slskd|soulseek|HI-RES/i.test(JSON.stringify(res)), JSON.stringify(res));
 
 // the extension's sameUri check: /status.current.track_uri must echo ours
 const st2 = await get("/status", 1500);

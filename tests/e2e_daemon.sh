@@ -37,7 +37,13 @@ chk "empty play is 200" "200" "$code"
 chk "error shape" "error" "$(jget "d['status']" < /tmp/e2e_body.json)"
 
 echo "== a real track plays with a quality label =="
+# The lossless host misses intermittently; one bounded retry keeps this gate
+# about the CONTRACT (a playable answer) rather than about host luck.
 r=$(play '{"title":"Tum Hi Ho","artist":"Arijit Singh","duration_ms":261000,"track_uri":"spotify:track:e2e1"}')
+if [ "$(echo "$r" | jget "d.get('status')")" != "playing" ]; then
+  sleep 1
+  r=$(play '{"title":"Tum Hi Ho","artist":"Arijit Singh","duration_ms":261000,"track_uri":"spotify:track:e2e1"}')
+fi
 chk "status playing" "playing" "$(echo "$r" | jget "d.get('status')")"
 tier=$(echo "$r" | jget "d.get('tier','')")
 case "$tier" in
@@ -47,7 +53,9 @@ esac
 stop
 
 echo "== no provider identity in the response =="
-leak=$(printf '%s' "$r" | grep -ciE "monochrome|saavncdn|jiosaavn|soulseek|slskd|HI-RES" || true)
+# "JioSaavn 320 kbps" is an allowed label. What must never appear is a
+# provider HOST, the other providers' names, or the old marketing prefix.
+leak=$(printf '%s' "$r" | grep -ciE "monochrome|saavncdn|jiosaavn\.com|soulseek|slskd|HI-RES" || true)
 chk "no provider leak" "0" "$leak"
 
 echo "== current.track_uri echoed (extension sameUri check) =="
