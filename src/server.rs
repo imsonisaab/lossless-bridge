@@ -1112,8 +1112,52 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 
+/// Delete abandoned `.part` spools.
+///
+/// A stream that is played from a Growing reader never promotes when the sink
+/// stops early, so `StreamCache/incomplete/` grew to 48 MB of dead partials on
+/// this machine. Anything untouched for 15 minutes is not being written by a
+/// live spool (a spool writes continuously) and is removed.
+fn sweep_incomplete(max_age: Duration) -> usize {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::path::PathBuf::from(format!(
+        "{home}/.local/slskd/downloads/StreamCache/incomplete"
+    ));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("part") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|m| m.elapsed().map(|age| age > max_age).unwrap_or(false))
+            .unwrap_or(false);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub async fn serve(port: u16) -> anyhow::Result<()> {
     let state = AppState::new();
+    // One sweep at boot, then every five minutes. Startup covers the mess a
+    // previous run left behind; the loop covers long sessions.
+    let swept = sweep_incomplete(Duration::from_secs(900));
+    if swept > 0 {
+        tracing::info!("spool: removed {swept} abandoned .part file(s)");
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            sweep_incomplete(Duration::from_secs(900));
+        }
+    });
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("lossless: listening on http://{addr}");
@@ -1310,5 +1354,40 @@ mod resolve_contract_tests {
         assert!(!body.contains("tracks.monochrome.st"), "provider URL leaked");
         assert!(!body.contains("HI-RES"), "marketing prefix leaked");
         assert!(!body.contains("jiosaavn"), "fallback provider leaked");
+    }
+}
+
+#[cfg(test)]
+mod spool_hygiene {
+    use super::*;
+
+    /// The sweeper must delete old `.part` files and leave everything else.
+    #[test]
+    fn sweep_removes_only_stale_partials() {
+        let home = std::env::temp_dir().join(format!("lbc-sweep-{}", std::process::id()));
+        let dir = home.join(".local/slskd/downloads/StreamCache/incomplete");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("old.flac.part");
+        let keep = dir.join("old.flac");
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&keep, b"x").unwrap();
+
+
+        // With a zero window everything `.part` is stale.
+        let removed = {
+            // Point HOME at the temp tree for the duration of the call.
+            let prev = std::env::var("HOME").ok();
+            std::env::set_var("HOME", &home);
+            let n = sweep_incomplete(Duration::from_secs(0));
+            match prev {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            n
+        };
+        assert_eq!(removed, 1, "exactly the .part file must go");
+        assert!(!stale.exists());
+        assert!(keep.exists(), "a finished .flac must never be swept");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -99,6 +99,31 @@ output mode so both branches can be verified with no headset attached.
 decode gate (`tests/decode_320.rs`) that runs when `LOSSLESS_SMOKE_FILE` points
 at a downloaded 320 body.
 
+## Measured hit rate after the 2026-12-06 fixes
+
+Ten-track soak against the live daemon (`~/.config/spicetify/lossless-core`):
+
+| | Before | After |
+|---|---|---|
+| Tracks that played losslessly | 2-3 / 8 | **10 / 10** |
+| Worst-case time to first sample | 19-50 s | 3.3-9.2 s (one 33 s outlier on a slow hour) |
+| Fallback to 320 | most tracks | 0 / 10 |
+
+What made the difference:
+
+1. **Early wrong-body reject.** The host answers "not available" with a 1-2 KB
+   error body and *holds the connection open*. Waiting for a 64 KB prime burned
+   the whole budget; the magic is now checked the moment four bytes exist.
+2. **The magic is recorded by the writer**, not re-read from a path that
+   `finalize()` may already have renamed (that race let a 1369-byte body pass as
+   "primed" and die inside symphonia as `probe reach EOF at 0 bytes`).
+3. **Four cheap attempts** on fresh connections. A miss now costs ~0.2 s, and
+   the host misses intermittently for the same id.
+4. **The 320 fallback downloads in parallel** from the first millisecond and is
+   handed over only if lossless never primes — no serialised 2x25 s wait.
+5. **Duration guard scales with match quality**: exact title+artist tolerates
+   120 s of drift (remasters, film edits, bad caller metadata); fuzzy keeps 30 s.
+
 ## What the listener sees (labels, 2026-12-06)
 
 Tiers are reported as quality, never as a provider name:
