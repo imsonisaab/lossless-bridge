@@ -366,6 +366,57 @@ fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::P
     }
 }
 
+/// Is this body actually audio, or an HTML/JSON error page?
+///
+/// JioSaavn sometimes answers a resolved URL with a small text body. Handing
+/// that to rodio fails to decode and the listener hears nothing, which then
+/// looks like "neither lossless nor 320".
+fn looks_like_audio(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    bytes.starts_with(b"fLaC")
+        || bytes.starts_with(b"ID3")
+        || bytes.starts_with(&[0xff, 0xfb])
+        || bytes.starts_with(&[0xff, 0xf3])
+        || bytes.starts_with(&[0xff, 0xf2])
+        // ISO-BMFF: a 4-byte size then "ftyp" at offset 4.
+        || &bytes[4..8] == b"ftyp"
+        || bytes.starts_with(b"OggS")
+        || (bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WAVE")
+}
+
+/// Titles the host has confirmed it cannot serve losslessly, with the time we
+/// learned it. Bounded (entries expire) so a catalogue that gains a recording
+/// later is picked up again.
+static NO_LOSSLESS: once_cell::sync::Lazy<parking_lot::Mutex<Vec<(String, std::time::Instant)>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(Vec::new()));
+
+/// How long a "no lossless body" verdict is trusted.
+const NO_LOSSLESS_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn no_lossless_key(title: &str, artist: &str) -> String {
+    format!("{}|{}", title.trim().to_lowercase(), artist.trim().to_lowercase())
+}
+
+fn mark_no_lossless(title: &str, artist: &str) {
+    let key = no_lossless_key(title, artist);
+    let mut list = NO_LOSSLESS.lock();
+    let now = std::time::Instant::now();
+    list.retain(|(_, at)| now.duration_since(*at) < NO_LOSSLESS_TTL);
+    if !list.iter().any(|(k, _)| *k == key) {
+        list.push((key, now));
+    }
+}
+
+fn is_known_no_lossless(title: &str, artist: &str) -> bool {
+    let key = no_lossless_key(title, artist);
+    let now = std::time::Instant::now();
+    let mut list = NO_LOSSLESS.lock();
+    list.retain(|(_, at)| now.duration_since(*at) < NO_LOSSLESS_TTL);
+    list.iter().any(|(k, _)| *k == key)
+}
+
 /// Where a streamed FLAC lands: one stable path per title so a prefetch and a
 /// later `/play` find the same file.
 fn stream_cache_path(title: &str) -> std::path::PathBuf {
@@ -385,31 +436,40 @@ fn stream_cache_path(title: &str) -> std::path::PathBuf {
 /// Returns `None` (and cleans up the partial) when the host sent an error body
 /// or stalled. Callers retry once on a fresh connection: the lossless host
 /// drops long transfers, and a new connection to the same URL usually works.
+/// Why a lossless prime failed: the host answered with a non-FLAC body (a real
+/// "not available"), or it stalled/timed out (worth retrying elsewhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimeMiss {
+    WrongBody,
+    Stalled,
+}
+
 async fn prime_flac_within(
     client: reqwest::Client,
     url: String,
     dest: std::path::PathBuf,
     budget: Duration,
-) -> Option<(
+) -> std::result::Result<(
     crate::stream::Growing,
     std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
     std::path::PathBuf,
-)> {
+), PrimeMiss> {
     let (src, prog, part) =
         crate::stream::spool_media(client, url, 256 << 20, dest.clone());
     if crate::stream::Growing::wait_primed_flac(&prog, part.as_path(), budget) {
-        return Some((src, prog, dest));
+        return Ok((src, prog, dest));
     }
-    let err = {
+    let (err, wrong_body) = {
         let p = prog.0.lock().unwrap_or_else(|e| e.into_inner());
-        p.failed.clone()
+        let wrong = p.magic_len >= 4 && p.magic != *b"fLaC";
+        (p.failed.clone(), wrong)
     };
     tracing::warn!(
         "playback: stream priming failed ({})",
-        err.as_deref().unwrap_or("no fLaC magic")
+        err.as_deref().unwrap_or(if wrong_body { "host sent a non-FLAC body" } else { "stalled" })
     );
     let _ = std::fs::remove_file(&part);
-    None
+    Err(if wrong_body { PrimeMiss::WrongBody } else { PrimeMiss::Stalled })
 }
 
 async fn prime_flac(
@@ -421,7 +481,9 @@ async fn prime_flac(
     std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
     std::path::PathBuf,
 )> {
-    prime_flac_within(client, url, dest, Duration::from_millis(25000)).await
+    prime_flac_within(client, url, dest, Duration::from_millis(25000))
+        .await
+        .ok()
 }
 
 /// Resolve → download → decode, then hand the PCM to the app's player.
@@ -755,7 +817,13 @@ pub async fn play(
     // answers "not available" intermittently for the same id, so a retry often
     // turns a 320 fallback into real FLAC.
     let mut primed = None;
-    for attempt in 1..=4 {
+    let mut all_wrong_body = true;
+    let known_missing = is_known_no_lossless(&title, &artist);
+    if known_missing {
+        tracing::info!("playback: {title} is known to have no lossless body, skipping attempts");
+    }
+    let attempts = if known_missing { 1 } else { 6 };
+    for attempt in 1..=attempts {
         let dest_try = if attempt == 1 {
             dest.clone()
         } else {
@@ -765,17 +833,32 @@ pub async fn play(
                 attempt
             ))
         };
-        primed = prime_flac_within(
+        match prime_flac_within(
             st.client.clone(),
             res.url.clone(),
             dest_try,
-            Duration::from_millis(6000),
+            Duration::from_millis(3000),
         )
-        .await;
-        if primed.is_some() {
-            break;
+        .await
+        {
+            Ok(p) => {
+                primed = Some(p);
+                break;
+            }
+            Err(miss) => {
+                if miss != PrimeMiss::WrongBody {
+                    all_wrong_body = false;
+                }
+                tracing::info!("playback: lossless attempt {attempt} missed for {title} ({miss:?})");
+            }
         }
-        tracing::info!("playback: lossless attempt {attempt} missed for {title}");
+    }
+    // The host is telling us, six times, that it does not have this recording.
+    // Remember that for a while so the next play of the same title goes
+    // straight to 320 instead of spending another 18 s proving it again.
+    if primed.is_none() && all_wrong_body {
+        mark_no_lossless(&title, &artist);
+        tracing::info!("playback: {title} has no lossless body on this host (cached)");
     }
     let Some((source, _progress, tmp)) = primed else {
         // Lossless did not prime in time. The 320 body has been downloading
@@ -785,6 +868,21 @@ pub async fn play(
         if let Some((fb, _fb_src, fb_prog, fb_dest)) = fb_bundle {
             if crate::stream::Growing::wait_complete(&fb_prog, Duration::from_secs(20)) {
                 if let Ok(bytes) = std::fs::read(&fb_dest) {
+                    if !looks_like_audio(&bytes) {
+                        tracing::warn!(
+                            "playback: 320 body for {title} is not audio ({} bytes)",
+                            bytes.len()
+                        );
+                        let _ = std::fs::remove_file(&fb_dest);
+                        return (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "status": "error",
+                                "error": "fallback body was not audio",
+                                "play_seq": seq,
+                            })),
+                        );
+                    }
                     if !bytes.is_empty() {
                         let fb_meta = Meta {
                             track_uri: track_uri.clone(),
@@ -1394,5 +1492,23 @@ mod spool_hygiene {
         assert!(!stale.exists());
         assert!(keep.exists(), "a finished .flac must never be swept");
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod audio_sniff {
+    use super::*;
+
+    #[test]
+    fn recognises_audio_and_rejects_pages() {
+        assert!(looks_like_audio(b"fLaC\0\0\0\0\0\0\0\0"));
+        assert!(looks_like_audio(b"\0\0\0\x1cftypisom\0\0\0\0"));
+        assert!(looks_like_audio(b"ID3\x04\0\0\0\0\0\0\0\0"));
+        assert!(looks_like_audio(b"OggS\0\0\0\0\0\0\0\0"));
+        assert!(looks_like_audio(b"RIFF\0\0\0\0WAVEfmt "));
+        assert!(!looks_like_audio(b"<!DOCTYPE html><html>"));
+        assert!(!looks_like_audio(b"{\"error\":\"nope\"}"));
+        assert!(!looks_like_audio(b""));
+        assert!(!looks_like_audio(b"fLaC")); // too short to trust
     }
 }
