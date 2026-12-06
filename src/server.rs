@@ -366,6 +366,64 @@ fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::P
     }
 }
 
+/// Where a streamed FLAC lands: one stable path per title so a prefetch and a
+/// later `/play` find the same file.
+fn stream_cache_path(title: &str) -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let safe: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
+        .collect();
+    std::path::PathBuf::from(format!(
+        "{home}/.local/slskd/downloads/StreamCache/{}.flac",
+        safe.trim()
+    ))
+}
+
+/// Spool a lossless stream and wait until it carries a real FLAC header.
+///
+/// Returns `None` (and cleans up the partial) when the host sent an error body
+/// or stalled. Callers retry once on a fresh connection: the lossless host
+/// drops long transfers, and a new connection to the same URL usually works.
+async fn prime_flac_within(
+    client: reqwest::Client,
+    url: String,
+    dest: std::path::PathBuf,
+    budget: Duration,
+) -> Option<(
+    crate::stream::Growing,
+    std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
+    std::path::PathBuf,
+)> {
+    let (src, prog, part) =
+        crate::stream::spool_media(client, url, 256 << 20, dest.clone());
+    if crate::stream::Growing::wait_primed_flac(&prog, part.as_path(), budget) {
+        return Some((src, prog, dest));
+    }
+    let err = {
+        let p = prog.0.lock().unwrap_or_else(|e| e.into_inner());
+        p.failed.clone()
+    };
+    tracing::warn!(
+        "playback: stream priming failed ({})",
+        err.as_deref().unwrap_or("no fLaC magic")
+    );
+    let _ = std::fs::remove_file(&part);
+    None
+}
+
+async fn prime_flac(
+    client: reqwest::Client,
+    url: String,
+    dest: std::path::PathBuf,
+) -> Option<(
+    crate::stream::Growing,
+    std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
+    std::path::PathBuf,
+)> {
+    prime_flac_within(client, url, dest, Duration::from_millis(25000)).await
+}
+
 /// Resolve → download → decode, then hand the PCM to the app's player.
 pub async fn play(
     State(st): State<Arc<AppState>>,
@@ -606,7 +664,7 @@ pub async fn play(
                         title: title.clone(),
                         artist: artist.clone(),
                         codec: "FLAC".into(),
-                        tier: "16 bit / 44.1 kHz lossless".into(),
+                        tier: "16 bit / 44.1 kHz Lossless".into(),
                         source: "library".into(),
                         bitrate_kbps: 0,
                         duration_ms: duration_ms as u64,
@@ -620,7 +678,7 @@ pub async fn play(
                             StatusCode::OK,
                             axum::Json(serde_json::json!({
                                 "status": "playing",
-                                "tier": "16 bit / 44.1 kHz lossless",
+                                "tier": "16 bit / 44.1 kHz Lossless",
                                 "codec": "FLAC",
                                 "bitrate_kbps": 0,
                                 "source": "library",
@@ -654,47 +712,27 @@ pub async fn play(
     // Stream into the library, not /tmp: the download keeps running after
     // playback starts, so when the track ends the file is already complete and
     // the next play of it is a local read (~0.1 s) instead of a second fetch.
-    let home = std::env::var("HOME").unwrap_or_default();
-    let safe: String = title
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
-        .collect();
-    let dest = std::path::PathBuf::from(format!(
-        "{home}/.local/slskd/downloads/StreamCache/{}.flac",
-        safe.trim()
-    ));
-    let (source, progress, tmp) =
-        crate::stream::spool_media(st.client.clone(), res.url.clone(), 256 << 20, dest);
-    // Prime = decoder has a real FLAC header, not just bytes. A 1369-byte error
-    // body used to pass as "primed" and then fail inside rodio as an MP4
-    // overread, leaving the player paused with silence.
-    // A miss here is a hard stop, not a hint: a short error body used to prime
-    // anyway and reach rodio, which failed as an MP4 overread and left the
-    // player paused. Never start playback without a verified FLAC header.
-    if !crate::stream::Growing::wait_primed_flac(&progress, tmp.as_path(), Duration::from_millis(25000)) {
-        let err = {
-            let p = progress.0.lock().unwrap_or_else(|e| e.into_inner());
-            p.failed.clone()
-        };
-        tracing::warn!("playback: stream priming failed for {title} ({})", err.as_deref().unwrap_or("no fLaC magic"));
-        let _ = std::fs::remove_file(&tmp);
-        // Last resort: the listener would rather hear the track at 320 kbps
-        // than silence. Only reached after the lossless path failed.
-        if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
-            tracing::info!("playback: falling back to {} for {title}", fb.tier);
-            let fb_meta = Meta {
-                    track_uri: track_uri.clone(),
-                title: title.clone(),
-                artist: artist.clone(),
-                codec: fb.codec.clone(),
-                tier: fb.tier.clone(),
-                source: fb.source.clone(),
-                bitrate_kbps: fb.bitrate_kbps,
-                duration_ms: duration_ms as u64,
-                bit_depth: 0,
-                sample_rate: 44_100,
+    let dest = stream_cache_path(&title);
+    // Two attempts: the lossless host drops long transfers mid-body, and a
+    // fresh connection to the same URL normally serves. Without the retry a
+    // transient stall cost the listener the lossless tier entirely.
+    // FR-1 (2026-12-06): race the fallback instead of serialising it. The
+    // lossless host is slow and drops transfers, so waiting for two 25 s
+    // primes before even asking JioSaavn meant ~50 s of silence. The 320 body
+    // now downloads in the background from the first millisecond; whichever
+    // tier is ready first wins.
+    let (fallback_tx, fallback_rx) = std::sync::mpsc::channel();
+    {
+        let client = st.client.clone();
+        let title = title.clone();
+        let artist = artist.clone();
+        std::thread::spawn(move || {
+            let build = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            let Ok(rt) = build else { return };
+            let Some(fb) = rt.block_on(crate::jiosaavn::search_320(&client, &title, &artist, duration_ms)) else {
+                return;
             };
-            let fb_dest = std::env::temp_dir().join(format!(
+            let dest = std::env::temp_dir().join(format!(
                 "lossless-fb-{}-{}.m4a",
                 std::process::id(),
                 std::time::SystemTime::now()
@@ -703,18 +741,64 @@ pub async fn play(
                     .unwrap_or(0)
             ));
             let (src, prog, _part) =
-                crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, fb_dest.clone());
-            // The 320 body is an MP4: play it only once it is whole, or the
-            // decoder reads a truncated mdat and goes silent (the bug behind
-            // "song never starts, then native blips"). A sub-second download
-            // costs ~1.5 s here and removes every overread/end-of-stream path.
-            let complete = crate::stream::Growing::wait_complete(&prog, Duration::from_secs(30));
-            if complete {
-                match std::fs::read(&fb_dest) {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        if st.player.play(bytes, fb_meta, position_ms).is_ok() {
-                            let _ = std::fs::remove_file(&fb_dest);
-                            drop(src);
+                crate::stream::spool_media(client, fb.url.clone(), 256 << 20, dest.clone());
+            // Keep `src` alive in the channel: dropping it stops the spool.
+            let _ = fallback_tx.send((fb, src, prog, dest));
+        });
+    }
+
+    // A miss is now cheap: the wrong-body check fires on the first four bytes,
+    // so several fresh connections cost less than one 9 s stall did. The host
+    // answers "not available" intermittently for the same id, so a retry often
+    // turns a 320 fallback into real FLAC.
+    let mut primed = None;
+    for attempt in 1..=4 {
+        let dest_try = if attempt == 1 {
+            dest.clone()
+        } else {
+            dest.with_file_name(format!(
+                "{}-retry{}.flac",
+                dest.file_stem().and_then(|s| s.to_str()).unwrap_or("track"),
+                attempt
+            ))
+        };
+        primed = prime_flac_within(
+            st.client.clone(),
+            res.url.clone(),
+            dest_try,
+            Duration::from_millis(8000),
+        )
+        .await;
+        if primed.is_some() {
+            break;
+        }
+        tracing::info!("playback: lossless attempt {attempt} missed for {title}");
+    }
+    let Some((source, _progress, tmp)) = primed else {
+        // Lossless did not prime in time. The 320 body has been downloading
+        // in the background since before the first attempt, so this is a
+        // hand-off, not a fresh request.
+        let fb_bundle = fallback_rx.recv_timeout(Duration::from_secs(25)).ok();
+        if let Some((fb, _fb_src, fb_prog, fb_dest)) = fb_bundle {
+            if crate::stream::Growing::wait_complete(&fb_prog, Duration::from_secs(20)) {
+                if let Ok(bytes) = std::fs::read(&fb_dest) {
+                    if !bytes.is_empty() {
+                        let fb_meta = Meta {
+                            track_uri: track_uri.clone(),
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            codec: fb.codec.clone(),
+                            tier: fb.tier.clone(),
+                            source: fb.source.clone(),
+                            bitrate_kbps: fb.bitrate_kbps,
+                            duration_ms: duration_ms as u64,
+                            bit_depth: 0,
+                            sample_rate: 44_100,
+                        };
+                        let ok = st.player.play(bytes, fb_meta, position_ms).is_ok();
+                        let _ = std::fs::remove_file(&fb_dest);
+                        if ok {
+                            tracing::info!("playback: falling back to {} for {title}", fb.tier);
                             return (
                                 StatusCode::OK,
                                 axum::Json(serde_json::json!({
@@ -730,58 +814,20 @@ pub async fn play(
                             );
                         }
                     }
-                    Ok(_) => tracing::warn!("playback: 320 body empty for {title}"),
-                    Err(e) => tracing::warn!("playback: 320 body unreadable ({e})"),
                 }
-                let _ = std::fs::remove_file(&fb_dest);
-            } else if let Some(fb2) = {
-                // Truncated/slow host: one retry, still silent on failure.
-                tracing::warn!("playback: 320 body incomplete for {title}, retrying once");
-                crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await
-            } {
-                let fb2_dest = std::env::temp_dir().join(format!(
-                    "lossless-fb-{}-{}.m4a",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0)
-                ));
-                let (src2, prog2, _part2) =
-                    crate::stream::spool_media(st.client.clone(), fb2.url.clone(), 256 << 20, fb2_dest.clone());
-                if crate::stream::Growing::wait_complete(&prog2, Duration::from_secs(20)) {
-                    if let Ok(bytes) = std::fs::read(&fb2_dest) {
-                        if !bytes.is_empty() && st.player.play(bytes, fb_meta, position_ms).is_ok() {
-                            let _ = std::fs::remove_file(&fb2_dest);
-                            drop(src2);
-                            return (
-                                StatusCode::OK,
-                                axum::Json(serde_json::json!({
-                                    "status": "playing",
-                                    "tier": fb2.tier,
-                                    "codec": fb2.codec,
-                                    "bitrate_kbps": fb2.bitrate_kbps,
-                                    "source": "fallback",
-                                    "play_seq": seq,
-                                    "position_ms": position_ms,
-                                    "fallback": true,
-                                })),
-                            );
-                        }
-                    }
-                }
-                let _ = std::fs::remove_file(&fb2_dest);
             }
+            let _ = std::fs::remove_file(&fb_dest);
         }
+        tracing::warn!("playback: neither lossless nor 320 for {title}");
         return (
             StatusCode::BAD_GATEWAY,
             axum::Json(serde_json::json!({
                 "status": "error",
-                "error": err.unwrap_or_else(|| "no lossless or 320 source".to_string()),
+                "error": "no lossless or 320 source",
                 "play_seq": seq,
             })),
         );
-    }
+    };
 
     // A newer play landed while this one downloaded.
     if st.player.generation() != play_generation {
@@ -929,11 +975,26 @@ pub async fn prefetch(
         if title.is_empty() {
             continue;
         }
-        st.harvester.harvest(title.clone(), artist.clone());
         let mode = st.output.read().await.mode;
         let isrc = t.get("isrc").and_then(|i| i.as_str());
-        if race_resolve(&st.client, &title, &artist, dur, isrc, mode).await.is_some() {
+        if let Some(res) = race_resolve(&st.client, &title, &artist, dur, isrc, mode).await {
             warmed += 1;
+            // Warm the BYTES, not just the search result. The lossless host
+            // serves ~85-220 KB/s, so a 25 s prime budget is not enough when
+            // the download only starts on /play. Spooling here (in the
+            // background) means the track is already on disk when it starts.
+            let dest = stream_cache_path(&title);
+            let client = st.client.clone();
+            let url = res.url.clone();
+            tokio::spawn(async move {
+                if let Some((_src, prog, _part)) =
+                    prime_flac(client, url, dest).await
+                {
+                    // Keep the writer going: dropping `_src` would stop the
+                    // spool at the primed byte count.
+                    drop(prog);
+                }
+            });
         }
     }
     (

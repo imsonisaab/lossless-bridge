@@ -47,6 +47,15 @@ pub struct Progress {
     pub written: u64,
     pub done: bool,
     pub failed: Option<String>,
+    /// First four bytes exactly as the host sent them, captured by the writer.
+    ///
+    /// Re-opening the `.part` path to check the FLAC magic raced the atomic
+    /// rename: between `finalize()` and the check the file was gone, the read
+    /// failed, and a 1369-byte error body could slip through as "primed" (the
+    /// player then died inside symphonia with "probe reach EOF at 0 bytes").
+    /// Recording the bytes at write time removes the race entirely.
+    pub magic: [u8; 4],
+    pub magic_len: usize,
 }
 
 pub struct Growing {
@@ -84,14 +93,23 @@ impl Growing {
                 let _ = std::fs::remove_file(path);
                 return false;
             }
-            if p.written >= PRIME_BYTES {
+            // Reject a wrong body the moment its first four bytes are in. The
+            // lossless host answers "not available" with a 1-2 KB error body
+            // and then holds the connection open, so waiting for PRIME_BYTES
+            // burned the whole budget on a body that could never be FLAC.
+            if p.magic_len >= 4 && p.magic != *b"fLaC" {
                 drop(p);
-                return file_has_flac_magic(path);
+                return false;
+            }
+            if p.written >= PRIME_BYTES {
+                let magic_ok = p.magic_len >= 4 && p.magic == *b"fLaC";
+                drop(p);
+                return magic_ok;
             }
             if p.done {
-                let ok = p.written >= 4;
+                let magic_ok = p.magic_len >= 4 && p.magic == *b"fLaC";
                 drop(p);
-                return ok && file_has_flac_magic(path);
+                return magic_ok;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -618,13 +636,22 @@ fn fetch_to(
                     if writer_file.flush().is_err() {
                         return Err("flush".into());
                     }
+                    let first_chunk = total == chunk.len() as u64;
                     total += chunk.len() as u64;
-                    if total == chunk.len() as u64 {
+                    if first_chunk {
                         tracing::info!("spool: first chunk {} bytes", chunk.len());
                     }
                     {
                         let (l, cv) = &**shared;
-                        l.lock().unwrap_or_else(|e| e.into_inner()).written = total;
+                        let mut p = l.lock().unwrap_or_else(|e| e.into_inner());
+                        // Capture the magic once, from the bytes themselves.
+                        if p.magic_len < 4 {
+                            let have = p.magic_len;
+                            let take = chunk.len().min(4 - have);
+                            p.magic[have..have + take].copy_from_slice(&chunk[..take]);
+                            p.magic_len = have + take;
+                        }
+                        p.written = total;
                         cv.notify_all();
                     }
                     if total >= max_bytes {
@@ -990,5 +1017,39 @@ mod tests {
         assert!(!final_path.exists(), "no playable file may be promoted");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod magic_gate {
+    use super::*;
+
+    /// The FLAC gate must read the bytes the writer saw, never re-open a path
+    /// that `finalize()` may already have renamed away.
+    #[test]
+    fn recorded_magic_decides_flac_acceptance() {
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        {
+            let (l, _) = &*shared;
+            let mut p = l.lock().unwrap();
+            p.magic = *b"fLaC";
+            p.magic_len = 4;
+            p.written = PRIME_BYTES;
+        }
+        // No file exists at this path at all: the old implementation would have
+        // returned false here because it tried to open it.
+        let missing = Path::new("/tmp/lb-does-not-exist-magic-gate.flac");
+        assert!(Growing::wait_primed_flac(&shared, missing, Duration::from_millis(50)));
+
+        let not_flac: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        {
+            let (l, _) = &*not_flac;
+            let mut p = l.lock().unwrap();
+            p.magic = [0x00, 0x00, 0x00, 0x1c]; // MP4 ftyp box
+            p.magic_len = 4;
+            p.written = PRIME_BYTES;
+        }
+        assert!(!Growing::wait_primed_flac(&not_flac, missing, Duration::from_millis(50)));
     }
 }

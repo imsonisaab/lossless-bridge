@@ -33,10 +33,22 @@ pub struct Harvester {
 impl Harvester {
     pub fn new() -> Arc<Self> {
         let home = std::env::var("HOME").unwrap_or_default();
-        let key = read_key(&format!("{home}/.local/slskd/config/creds.env")).unwrap_or_default();
+        // Off unless explicitly asked for. The bridge is a streaming player:
+        // it buffers the track it is about to play and keeps nothing. A
+        // background Soulseek downloader fills the disk (741 MB observed) and
+        // delays every start while it waits for files nobody asked to keep.
+        // `LOSSLESS_HARVEST=1` turns it back on.
+        let opted_in = std::env::var("LOSSLESS_HARVEST")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let key = if opted_in {
+            read_key(&format!("{home}/.local/slskd/config/creds.env")).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let enabled = !key.is_empty();
         if !enabled {
-            tracing::info!("harvest: no slskd key found, disabled");
+            tracing::info!("harvest: disabled (streaming only; set LOSSLESS_HARVEST=1 to enable)");
         }
         Arc::new(Self {
             seen: Mutex::new(HashMap::new()),

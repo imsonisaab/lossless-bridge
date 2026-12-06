@@ -146,7 +146,7 @@ pub async fn search_320(
     best.map(|(_, url)| {
         Resolved::new(
             url,
-            "320 kbps AAC",
+            "JioSaavn 320 kbps",
             "AAC",
             320,
             "jiosaavn-fallback",

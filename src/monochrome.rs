@@ -37,6 +37,10 @@ const SEARCH_TIMEOUT: Duration = Duration::from_millis(9000);
 /// rejected separately, so the guard no longer needs to be tight.
 const DURATION_GUARD_MS: i64 = 30_000;
 
+/// A candidate whose title matches exactly and whose artist agrees may differ
+/// by this much: remasters, film edits and Spotify's own metadata drift.
+const EXACT_MATCH_DURATION_GUARD_MS: i64 = 120_000;
+
 /// Title tokens that mean "not the recording Spotify reported". A candidate
 /// carrying one the query did not ask for is rejected, not demoted.
 const VERSION_TOKENS: &[&str] = &[
@@ -167,7 +171,13 @@ fn best_from_tracks(items: &[serde_json::Value], base: &str, q: &Query<'_>) -> O
         // provider name. 44.1 kHz is the catalogue rate; 16 bit is the floor.
         let stream = format!("{base}/track/{id}");
         let depth = score.bit_depth;
-        let tier = format!("{depth} bit / 44.1 kHz lossless");
+        // Listener-facing label only. 24-bit masters say "Hi-Res"; everything
+        // else is plain lossless. No provider name, no fake bitrate.
+        let tier = if depth >= 24 {
+            format!("{depth} bit / 44.1 kHz Hi-Res Lossless")
+        } else {
+            format!("{depth} bit / 44.1 kHz Lossless")
+        };
         let res = Resolved::new(stream, &tier, "FLAC", 1000, "monochrome")
             .with_depth(depth, 44_100);
 
@@ -271,7 +281,19 @@ fn candidate_score(t: &serde_json::Value, q: &Query<'_>) -> Option<Score> {
     } else {
         0
     };
-    if q.wanted_ms > 0 && dur_ms > 0 && dur_delta > DURATION_GUARD_MS {
+    // The guard is a tie-breaker against live cuts and lyric videos, not a
+    // reason to refuse an exact title+artist. Spotify and the catalogue
+    // disagree by tens of seconds on remasters and film edits, and a wrong
+    // duration from the caller used to reject every candidate outright.
+    let title_exact = similarity(&normalise(q.wanted_title), &normalise(title)) >= 1.0;
+    let artist_ok = q.wanted_artist.is_empty()
+        || similarity(&normalise(q.wanted_artist), &normalise(&artists)) > 0.0;
+    let guard = if title_exact && artist_ok {
+        EXACT_MATCH_DURATION_GUARD_MS
+    } else {
+        DURATION_GUARD_MS
+    };
+    if q.wanted_ms > 0 && dur_ms > 0 && dur_delta > guard {
         return None;
     }
 
@@ -514,14 +536,29 @@ mod tests {
     }
 
     #[test]
-    fn duration_drift_beyond_thirty_seconds_is_rejected() {
-        // The guard is 30 s: real catalogue durations differ from Spotify's by
-        // tens of seconds on live/extended masters, and rejecting those cost
-        // every FLAC play of an otherwise exact title/artist match.
+    fn duration_guard_scales_with_match_quality() {
+        // An exact title + artist match tolerates a big drift (remasters, film
+        // edits, wrong caller metadata). A loose match does not.
         let t = track("Kesariya", &["Arijit Singh"], 268_000, "", true, 24);
         let none = no_allowed();
-        let qq = q("kesariya", 230_000, "Arijit Singh", "Kesariya", "", &none);
-        assert!(candidate_score(&t, &qq).is_none());
+
+        let exact = q("kesariya", 230_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(
+            candidate_score(&t, &exact).is_some(),
+            "exact title match must survive a 38 s drift"
+        );
+
+        // Past the exact-match allowance it is still rejected.
+        let too_far = q("kesariya", 100_000, "Arijit Singh", "Kesariya", "", &none);
+        assert!(candidate_score(&t, &too_far).is_none());
+
+        // A non-exact title (one wanted token missing) keeps the tight 30 s
+        // guard, so the same drift is rejected.
+        let loose = q("kesariya", 230_000, "Arijit Singh", "Kesariya Brahma", "", &none);
+        assert!(
+            candidate_score(&t, &loose).is_none(),
+            "a partial title match must not get the exact-match allowance"
+        );
     }
 
     #[test]
