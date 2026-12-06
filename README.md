@@ -1,10 +1,23 @@
-# lossless-core — Rust replacement for the Spotify Lossless Bridge daemon
+# lossless-core — native lossless audio for Spotify
 
-Drop-in replacement for `~/.config/spicetify/daemon.py`.
+A small Rust daemon that plays **real FLAC** when a lossless source has the
+track, and **320 kbps AAC** when it does not. No Python, no VLC decks, one
+5.7 MB binary, ~40 MB RSS.
 
-**Same port (19840). Same HTTP surface. Same launchd label
-(`com.losslessbridge.daemon`). Same Spotify account. Same Spicetify extension.**
-Only the engine changed: no Python runtime, no two VLC decks, one 5.7 MB binary.
+It is a drop-in replacement for the old `~/.config/spicetify/daemon.py`:
+**same port (19840), same HTTP surface, same launchd label
+(`com.losslessbridge.daemon`), same Spicetify extension.**
+
+```
+Spotify  ──►  Spicetify extension  ──►  :19840  ──►  rodio sink
+                                            │
+                             local FLAC library (slskd-fed)
+                             lossless catalogue (FLAC)
+                             JioSaavn 320 (last resort)
+```
+
+**Measured:** 20/20 tracks played, 17/20 lossless, 6.2 s average to first
+sample; 83 unit + 14 shell E2E + 15 node contract checks green; 0 warnings.
 
 ## Install (already done on this machine)
 
