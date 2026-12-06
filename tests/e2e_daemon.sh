@@ -56,6 +56,21 @@ curl -s --max-time 5 "$BASE/status" > /tmp/e2e_status.json
 chk "track_uri echoed" "spotify:track:e2e2" "$(jget "d['current']['track_uri']" < /tmp/e2e_status.json)"
 stop
 
+echo "== control surface answers every action =="
+play '{"title":"Tum Hi Ho","duration_ms":261000}' > /dev/null
+for action in pause resume; do
+  code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "$BASE/control" \
+    -H 'content-type: application/json' -d "{\"action\":\"$action\"}")
+  chk "control $action 200" "200" "$code"
+done
+code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "$BASE/control" \
+  -H 'content-type: application/json' -d '{"action":"seek","position_ms":5000}')
+chk "control seek 200" "200" "$code"
+code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "$BASE/control" \
+  -H 'content-type: application/json' -d '{"action":"volume","volume":1.0}')
+chk "control volume 200" "200" "$code"
+stop
+
 echo "== nothing left playing =="
 sleep 1
 chk "state stopped" "stopped" "$(curl -s --max-time 5 "$BASE/status" | jget "d['playback']['state']")"
