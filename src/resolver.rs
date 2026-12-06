@@ -11,10 +11,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resolved {
+    /// Provider stream URL. `#[serde(skip)]`: it is for the daemon's own
+    /// fetch, never for the listener. Serializing it leaked the provider
+    /// host into /resolve and /play responses.
+    #[serde(skip)]
     pub url: String,
     pub tier: String,
     pub codec: String,
     pub bitrate_kbps: u32,
+    /// Provider name. Kept internal; responses report a generic kind.
+    #[serde(skip)]
     pub source: String,
     #[serde(default)]
     pub bit_depth: u8,

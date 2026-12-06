@@ -215,7 +215,7 @@ pub async fn resolve(
     if let Some(hit) = st.cache.lock().get(&key) {
         if hit.at.elapsed() < RESOLVE_TTL {
             let mut res = hit.res.clone();
-            res.tier = format!("{} · {}", mode_label(mode), res.tier);
+            res.tier = match mode_label(mode) { "" => res.tier.clone(), l => format!("{} · {}", l, res.tier) };
             return (StatusCode::OK, axum::Json(res)).into_response();
         }
     }
@@ -234,7 +234,7 @@ pub async fn resolve(
 
     match resolved {
         Some(mut res) => {
-            res.tier = format!("{} · {}", mode_label(mode), res.tier);
+            res.tier = match mode_label(mode) { "" => res.tier.clone(), l => format!("{} · {}", l, res.tier) };
             st.cache.lock().put(key, Cached { at: Instant::now(), res: res.clone() });
             (StatusCode::OK, axum::Json(res)).into_response()
         }
@@ -243,7 +243,10 @@ pub async fn resolve(
 }
 
 fn mode_label(_m: OutputMode) -> &'static str {
-    "HI-RES"
+    // Empty on purpose: the tier already says "16 bit / 44.1 kHz lossless".
+    // A "HI-RES · " prefix leaked a marketing label the listener never asked
+    // for and made the badge read "HI-RES · 16 bit ...".
+    ""
 }
 
 /// Ask Monochrome for the lossless candidate.
