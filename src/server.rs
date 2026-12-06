@@ -1439,20 +1439,39 @@ pub async fn prefetch(
         let isrc = t.get("isrc").and_then(|i| i.as_str());
         if let Some(res) = race_resolve(&st.client, &title, &artist, dur, isrc, mode).await {
             warmed += 1;
-            // Warm the BYTES, not just the search result. The lossless host
-            // serves ~85-220 KB/s, so a 25 s prime budget is not enough when
-            // the download only starts on /play. Spooling here (in the
-            // background) means the track is already on disk when it starts.
+            // Warm the BYTES, not just the search result, and do it with FOUR
+            // parallel range connections: the host throttles each connection
+            // (~150 KB/s), so one connection cannot finish a 30 MB FLAC before
+            // the track starts, while four give ~315 KB/s. The file is
+            // complete on disk by the time /play arrives, so playback starts
+            // from a local read instead of a cold network prime.
             let dest = stream_cache_path(&title);
             let client = st.client.clone();
             let url = res.url.clone();
             tokio::spawn(async move {
-                if let Some((_src, prog, _part)) =
-                    prime_flac(client, url, dest).await
-                {
-                    // Keep the writer going: dropping `_src` would stop the
-                    // spool at the primed byte count.
-                    drop(prog);
+                let full = crate::stream::download_ranged(
+                    client.clone(),
+                    url.clone(),
+                    dest.clone(),
+                    None,
+                    256 << 20,
+                );
+                match full {
+                    Ok(n) => tracing::info!(
+                        "prefetch: {} is on disk ({} bytes, ranged)",
+                        dest.display(),
+                        n
+                    ),
+                    Err(e) => {
+                        // No range support (or a host error): fall back to the
+                        // single-connection prime so prefetch is never worse.
+                        tracing::info!("prefetch: ranged failed ({e}), priming");
+                        if let Some((_src, prog, _part)) =
+                            prime_flac(client, url, dest).await
+                        {
+                            drop(prog);
+                        }
+                    }
                 }
             });
         }
