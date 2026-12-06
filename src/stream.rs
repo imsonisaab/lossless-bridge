@@ -1176,8 +1176,8 @@ mod fd_isolation {
 /// ranges = 315 KB/s, 8 = blocked. Four workers, each claiming an 8 MB slice,
 /// write with `write_at` so no two share a file offset.
 ///
-/// This is the PREFETCH path: it returns only when the file is complete, so the
-/// next track starts from disk instead of from a cold connection.
+/// This is the parallel path for both prefetch and playback: it returns only
+/// when the file is complete, so a decoder reading it can never underrun.
 pub fn download_ranged(
     client: reqwest::Client,
     url: String,
