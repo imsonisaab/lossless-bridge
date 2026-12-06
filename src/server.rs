@@ -362,13 +362,20 @@ fn artists_of(body: &PlayBody) -> String {
 /// only keeps `window[0]` verbatim - so it is appended to the window to make
 /// the file that is playing right now undeletable.
 fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::Path>) {
-    let Some(path) = matched else { return };
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return };
-    if window.iter().any(|w| w == stem) {
+    // Called from the main streaming path with `matched = None`, which used to
+    // return immediately: the rolling window never ran and StreamCache grew.
+    // The window alone is enough to decide what to keep.
+    let mut keep = window.to_vec();
+    if let Some(stem) = matched.and_then(|p| p.file_stem()).and_then(|s| s.to_str()) {
+        if !keep.iter().any(|w| w == stem) {
+            keep.push(stem.to_string());
+        }
+    }
+    if keep.is_empty() {
+        // No window information: deleting everything would be worse than
+        // leaving the cache alone.
         return;
     }
-    let mut keep = window.to_vec();
-    keep.push(stem.to_string());
     let removed = st.library.retain_only(&keep);
     if removed > 0 {
         tracing::debug!("playback: pruned {removed} out-of-window files");
