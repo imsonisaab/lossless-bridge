@@ -952,6 +952,61 @@ pub async fn play(
         }
     }
 
+    // DIRECT 320 MODE (default). The lossless host serves ~135 KB/s across
+    // 1-4 connections while a 16-bit FLAC needs 176 KB/s to stay real-time,
+    // so streaming FLAC stutters. 320 kbps AAC needs only ~40 KB/s and the
+    // built-in speakers cannot reproduce the difference. Local FLAC files
+    // still win above (zero network). Set LOSSLESS_FLAC=1 to try FLAC first.
+    if std::env::var("LOSSLESS_FLAC").map(|v| v != "1").unwrap_or(true) {
+        if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
+            let fb_meta = Meta {
+                track_uri: track_uri.clone(),
+                title: title.clone(),
+                artist: artist.clone(),
+                codec: fb.codec.clone(),
+                tier: fb.quality_label(),
+                source: fb.source.clone(),
+                bitrate_kbps: fb.bitrate_kbps,
+                duration_ms: duration_ms as u64,
+                bit_depth: 0,
+                sample_rate: 44_100,
+            };
+            let dest = std::env::temp_dir().join(format!(
+                "lossless-320-{}-{}.m4a",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let (_src, prog, _part) =
+                crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, dest.clone());
+            if crate::stream::Growing::wait_complete(&prog, Duration::from_secs(25)) {
+                if let Ok(bytes) = std::fs::read(&dest) {
+                    if !bytes.is_empty() {
+                        let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
+                        let _ = std::fs::remove_file(&dest);
+                        if ok {
+                            return (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "status": "playing",
+                                    "tier": fb.quality_label(),
+                                    "codec": fb.codec,
+                                    "bitrate_kbps": fb.bitrate_kbps,
+                                    "source": "fallback",
+                                    "play_seq": seq,
+                                    "position_ms": position_ms,
+                                })),
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&dest);
+        }
+    }
+
     // Lossless only: ask for the FLAC tier directly. The 320 rung is never even
     // constructed on this path, so it cannot leak into playback by accident.
     let Some(res) = race_resolve(

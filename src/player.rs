@@ -414,7 +414,20 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
 
     // `while let Ok(..)` ends the loop the moment every sender is dropped, so a
     // dead handle shuts the thread down cleanly instead of spinning.
-    while let Ok(cmd) = rx.recv() {
+    // The audio thread used to block in `recv()` until the next command, so the
+    // published snapshot never moved during playback: `/status` reported
+    // `time: 0.0` for a track that was playing fine, and the extension's
+    // progress logic saw a dead deck. A 500 ms tick republishes the live
+    // sink position between commands.
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(cmd) => cmd,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                publish!();
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match cmd {
             Cmd::Play { source, meta: m, position_ms, generation: gen, ack } => {
                 // Superseded before we even looked at it: drop it, but still ack
@@ -429,6 +442,12 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                 let result = (|| -> Result<(), String> {
                     let decoder = Decoder::try_from(BufReader::new(BoxReader(source)))
                         .map_err(|e| format!("decode: {e}"))?;
+                    eprintln!(
+                        "TRACE decoder: rate={} ch={} dur={:?}",
+                        decoder.sample_rate(),
+                        decoder.channels(),
+                        decoder.total_duration()
+                    );
                     // Re-open on a dead or missing device: unplugging
                     // headphones or a CoreAudio change used to leave audio
                     // dead until the daemon restarted.
@@ -463,6 +482,16 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                     // Append BEFORE seeking: calling try_seek on an empty sink
                     // is a silent no-op, so mid-song resumes always started at 0:00.
                     s.append(decoder);
+                    eprintln!(
+                        "TRACE after append: empty={} pos={:?} stream_cfg={:?}",
+                        s.empty(),
+                        s.get_pos(),
+                        handle.config()
+                    );
+                    std::thread::sleep(Duration::from_millis(1000));
+                    eprintln!("TRACE +1s: empty={} pos={:?}", s.empty(), s.get_pos());
+                    std::thread::sleep(Duration::from_millis(1000));
+                    eprintln!("TRACE +2s: empty={} pos={:?}", s.empty(), s.get_pos());
                     if position_ms > 0 {
                         if let Err(e) = s.try_seek(Duration::from_millis(position_ms)) {
                             tracing::debug!("initial seek to {position_ms}ms unsupported: {e}");
