@@ -474,14 +474,20 @@ fn stream_cache_path(title: &str) -> std::path::PathBuf {
 /// 64 KB that is the difference between an instant lossless start and a 320
 /// fallback the listener never asked for.
 fn warm_cached_flac(title: &str, duration_ms: u32) -> Option<(Vec<u8>, u8, u32)> {
-    let path = stream_cache_path(title);
-    let bytes = std::fs::read(&path).ok()?;
+    warm_cached_flac_path(&stream_cache_path(title), duration_ms)
+}
+
+/// Verify one cache file against the track that was asked for. Split out from
+/// `warm_cached_flac` so a body downloaded during `/play` is checked by the
+/// same rules as one that a prefetch left behind.
+fn warm_cached_flac_path(path: &std::path::Path, duration_ms: u32) -> Option<(Vec<u8>, u8, u32)> {
+    let bytes = std::fs::read(path).ok()?;
     // Too small to be a real song, or not a FLAC at all: a partial must never
     // be played, it is the "isomp4 overread" class of silence in another dress.
     if bytes.len() < 4096 || !bytes.starts_with(b"fLaC") {
         return None;
     }
-    let (depth, rate) = crate::library::flac_stream_info(&path).unwrap_or((16, 44_100));
+    let (depth, rate) = crate::library::flac_stream_info(path).unwrap_or((16, 44_100));
     if duration_ms > 0 && rate > 0 {
         // Same title is not the same recording. STREAMINFO's sample count is
         // the cheapest offline identity check there is, and 30 s is the same
@@ -522,6 +528,17 @@ enum PrimeMiss {
 /// lossless body arrive on a slow-but-working host, and the retry loop below
 /// no longer needs six swings at the same URL.
 const PRIME_BUDGET: Duration = Duration::from_millis(8000);
+
+/// How long `/play` waits for a whole lossless file before falling back to the
+/// streaming race.
+///
+/// The decoder stutters when it reads a growing spool that a single throttled
+/// connection cannot keep ahead of it; four parallel ranges can. But the
+/// extension abandons `/play` at ~35 s, and the resolve may take 9 of those, so
+/// the wait must stay well inside that. Override with
+/// `LOSSLESS_FULL_DOWNLOAD_MS` when the host is fast (or the listener is
+/// patient): a complete file never stutters, a growing one can.
+const LOSSLESS_DOWNLOAD_BUDGET: Duration = Duration::from_millis(20_000);
 
 async fn prime_flac_within(
     client: reqwest::Client,
@@ -581,6 +598,110 @@ async fn prime_flac(
     prime_flac_within(client, url, dest, Duration::from_millis(25000), None)
         .await
         .ok()
+}
+
+/// Download `url` into `dest` with parallel ranges, atomically.
+///
+/// `download_ranged` writes ranges out of order into a pre-sized file, so a
+/// reader must never see `dest` mid-download: the body lands in a sibling
+/// `-full.flac` and is renamed into place only once every byte is there. A
+/// crash or a cancelled download therefore leaves no half-file at the path the
+/// warm-cache check trusts - a holed file passes a magic check and plays as
+/// silence.
+fn download_ranged_atomic(
+    client: reqwest::Client,
+    url: String,
+    dest: std::path::PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    let full = dest.with_file_name(format!(
+        "{}-full.flac",
+        dest.file_stem().and_then(|s| s.to_str()).unwrap_or("track")
+    ));
+    let r = crate::stream::download_ranged(client, url, full.clone(), Some(cancel.clone()), max_bytes);
+    match r {
+        Ok(n) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
+            std::fs::rename(&full, &dest).map_err(|e| format!("promote: {e}"))?;
+            Ok(n)
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&full);
+            Err("cancelled".into())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&full);
+            Err(e)
+        }
+    }
+}
+
+/// Download the whole lossless body with parallel ranges, bounded by `budget`.
+///
+/// Returns the verified bytes plus the real depth/rate once the file is
+/// complete on disk and passes the same warm-cache verification a prefetched
+/// track gets. `None` means "fall back to the streaming spool": no range
+/// support, a host error, a slow body, or a body that is not the recording that
+/// was asked for.
+///
+/// The decoder reading this file has the whole track available, so it can
+/// never underrun mid-song - which the single-connection spool does, because
+/// the host throttles one connection below the FLAC's real-time bitrate.
+async fn download_lossless_within(
+    client: reqwest::Client,
+    url: String,
+    dest: std::path::PathBuf,
+    duration_ms: u32,
+    budget: Duration,
+) -> Option<(Vec<u8>, u8, u32)> {
+    // A prefetch may have finished the file between the warm check and here.
+    if let Some(hit) = warm_cached_flac_path(&dest, duration_ms) {
+        return Some(hit);
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let task = {
+        let dest = dest.clone();
+        tokio::task::spawn_blocking(move || {
+            download_ranged_atomic(client, url, dest, worker_cancel, 256 << 20)
+        })
+    };
+    match tokio::time::timeout(budget, task).await {
+        Ok(Ok(Ok(n))) => tracing::info!(
+            "playback: {n} bytes downloaded with parallel ranges ({budget:?} budget)"
+        ),
+        Ok(Ok(Err(e))) => {
+            tracing::info!("playback: ranged download failed ({e}), streaming instead");
+            let _ = std::fs::remove_file(&dest);
+            return None;
+        }
+        Ok(Err(e)) => {
+            tracing::info!("playback: ranged download task failed ({e}), streaming instead");
+            let _ = std::fs::remove_file(&dest);
+            return None;
+        }
+        Err(_) => {
+            // The wait is bounded, the work is not: stop the workers instead of
+            // leaving ten connections (four ranges + the race) on a host that
+            // blocks at eight. `download_ranged_atomic` unlinks its partial
+            // once the workers notice the flag.
+            tracing::info!(
+                "playback: ranged download exceeded {budget:?}, streaming instead"
+            );
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            return None;
+        }
+    }
+    match warm_cached_flac_path(&dest, duration_ms) {
+        Some(hit) => Some(hit),
+        None => {
+            // Wrong recording or not a FLAC: never let it sit at the cache path
+            // where a later warm check could trust it.
+            let _ = std::fs::remove_file(&dest);
+            tracing::warn!("playback: ranged body failed verification, streaming instead");
+            None
+        }
+    }
 }
 
 /// Resolve → download → decode, then hand the PCM to the app's player.
@@ -986,6 +1107,101 @@ pub async fn play(
             // Keep `src` alive in the channel: dropping it stops the spool.
             let _ = fallback_tx.send((fb, src, prog, dest));
         });
+    }
+
+    // Playback prefers a COMPLETE file. The single-connection spool cannot
+    // sustain 176 KB/s (a 16/44.1 FLAC) on a host that throttles each
+    // connection to ~150 KB/s: the decoder catches the writer and the track
+    // stutters mid-song. Four parallel ranges give ~315 KB/s, so try the whole
+    // download first, with a bounded wait, and keep the streaming race below as
+    // the fallback. The 320 body is already warming in the background.
+    let full_budget = Duration::from_millis(
+        std::env::var("LOSSLESS_FULL_DOWNLOAD_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(LOSSLESS_DOWNLOAD_BUDGET.as_millis() as u64),
+    );
+    if let Some((bytes, depth, rate)) = download_lossless_within(
+        st.client.clone(),
+        res.url.clone(),
+        dest.clone(),
+        duration_ms,
+        full_budget,
+    )
+    .await
+    {
+        if st.player.generation() != play_generation {
+            return (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({"status": "superseded"})),
+            );
+        }
+        let label = crate::resolver::quality_label(depth, rate, 0);
+        let meta = Meta {
+            track_uri: track_uri.clone(),
+            title: title.clone(),
+            artist: artist.clone(),
+            codec: "FLAC".into(),
+            tier: label.clone(),
+            source: res.source.clone(),
+            bitrate_kbps: 0,
+            duration_ms: duration_ms as u64,
+            bit_depth: depth,
+            sample_rate: rate,
+        };
+        match st.player.play_with_gen(bytes, meta, position_ms, play_generation) {
+            Ok(()) => {
+                // Lossless won: kill the 320 download and its spool.
+                fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Ok((_fb, _src, _prog, fb_dest)) =
+                    fallback_rx.recv_timeout(Duration::from_millis(50))
+                {
+                    let _ = std::fs::remove_file(&fb_dest);
+                }
+                // Keep `dest`: it is the cache for a replay.
+                prune_library(&st, &window, Some(dest.as_path()));
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": "playing",
+                        "tier": label,
+                        "codec": "FLAC",
+                        "bitrate_kbps": 0,
+                        "source": "lossless",
+                        "bit_depth": depth,
+                        "sample_rate": rate,
+                        "position_ms": position_ms,
+                        "play_seq": seq,
+                        "pcm_ready": true,
+                    })),
+                );
+            }
+            Err(e) if e == crate::player::SUPERSEDED => {
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": "superseded",
+                        "play_seq": seq,
+                    })),
+                );
+            }
+            Err(e) if e == crate::player::LOADING => {
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": "loading",
+                        "play_seq": seq,
+                        "position_ms": position_ms,
+                    })),
+                );
+            }
+            Err(e) => {
+                // A complete file that cannot be decoded is not a cache hit:
+                // drop it before the streaming fallback reuses the path.
+                tracing::warn!("playback: complete lossless file failed to play ({e})");
+                let _ = std::fs::remove_file(&dest);
+            }
+        }
     }
 
     // A miss is now cheap: the wrong-body check fires on the first four bytes,
@@ -1449,23 +1665,36 @@ pub async fn prefetch(
             let client = st.client.clone();
             let url = res.url.clone();
             tokio::spawn(async move {
-                let full = crate::stream::download_ranged(
-                    client.clone(),
-                    url.clone(),
-                    dest.clone(),
-                    None,
-                    256 << 20,
-                );
-                match full {
-                    Ok(n) => tracing::info!(
+                // The download is blocking and can run for minutes: keep it
+                // off the tokio workers (a blocked worker also stalls /status).
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ranged = {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let dest = dest.clone();
+                    tokio::task::spawn_blocking(move || {
+                        download_ranged_atomic(client, url, dest, cancel, 256 << 20)
+                    })
+                    .await
+                };
+                match ranged {
+                    Ok(Ok(n)) => tracing::info!(
                         "prefetch: {} is on disk ({} bytes, ranged)",
                         dest.display(),
                         n
                     ),
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         // No range support (or a host error): fall back to the
                         // single-connection prime so prefetch is never worse.
                         tracing::info!("prefetch: ranged failed ({e}), priming");
+                        if let Some((_src, prog, _part)) =
+                            prime_flac(client, url, dest).await
+                        {
+                            drop(prog);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::info!("prefetch: ranged task failed ({e}), priming");
                         if let Some((_src, prog, _part)) =
                             prime_flac(client, url, dest).await
                         {

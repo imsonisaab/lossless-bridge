@@ -1283,10 +1283,29 @@ pub fn download_ranged(
                     let mut resp = resp;
                     let mut offset = start;
                     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("body: {e}"))? {
+                        // A timed-out /play flips the flag: stop pulling bytes
+                        // for a request nobody wants any more, instead of
+                        // finishing this 8 MB slice first.
+                        if cancelled(&cancel) {
+                            return Err("cancelled".into());
+                        }
+                        // A host that ignores Range answers 200 with the WHOLE
+                        // body; writing it at `start` would run over the next
+                        // worker's bytes and still look like success.
+                        if offset + chunk.len() as u64 > end + 1 {
+                            return Err(format!("range {start}..={end} sent past its end"));
+                        }
                         file.write_all_at(&chunk, offset)
                             .map_err(|e| format!("write: {e}"))?;
                         offset += chunk.len() as u64;
                         written.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                    let want = end - start + 1;
+                    if offset - start != want {
+                        return Err(format!(
+                            "range {start}..={end} short: {} of {want} bytes",
+                            offset - start
+                        ));
                     }
                     Ok(offset - start)
                 });
@@ -1314,6 +1333,118 @@ pub fn download_ranged(
 #[cfg(test)]
 mod ranged {
     use super::*;
+    use std::net::TcpListener;
+
+    /// Serve `body` with HTTP Range support on a local port until dropped.
+    ///
+    /// Just enough HTTP for `download_ranged`: HEAD advertises
+    /// `Accept-Ranges: bytes` and the length, GET honours `Range:
+    /// bytes=a-b` with a 206 and the exact slice (or the whole body when no
+    /// range is asked for). Every connection is answered on its own thread,
+    /// because the downloader keeps four of them open at once.
+    fn serve_ranges(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    });
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        return;
+                    }
+                    let mut range: Option<(u64, u64)> = None;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(spec) = lower.strip_prefix("range: bytes=") {
+                            let spec = spec.trim();
+                            if let Some((a, b)) = spec.split_once('-') {
+                                let start = a.parse::<u64>().unwrap_or(0);
+                                let end = b
+                                    .parse::<u64>()
+                                    .unwrap_or(body.len().saturating_sub(1) as u64)
+                                    .min(body.len().saturating_sub(1) as u64);
+                                range = Some((start, end));
+                            }
+                        }
+                    }
+                    let is_head = request_line.starts_with("HEAD");
+                    let (status, slice): (&str, &[u8]) = match range {
+                        Some((a, b)) if a < body.len() as u64 => {
+                            let a = a as usize;
+                            let b = (b as usize).min(body.len() - 1);
+                            ("206 Partial Content", &body[a..=b])
+                        }
+                        _ => ("200 OK", &body[..]),
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    )
+                    .into_bytes();
+                    if !is_head {
+                        resp.extend_from_slice(slice);
+                    }
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (format!("http://{addr}/track.flac"), handle)
+    }
+
+    /// A ranged download must land EVERY byte of the source, in order.
+    ///
+    /// The lossless host throttles each connection, so playback now uses four
+    /// parallel byte ranges. If a worker wrote past its slice, skipped one, or
+    /// the file was left with holes, the decoder would hear corrupt audio - so
+    /// the assertion is byte-for-byte equality with the source, not a size.
+    #[test]
+    fn ranged_download_is_byte_identical_to_source() {
+        // Large enough for several 8 MB chunks across four workers, with a
+        // non-repeating pattern so a shifted or duplicated write cannot pass.
+        let source: Vec<u8> = (0..(17u64 << 20))
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8)
+            .collect();
+        let (url, server) = serve_ranges(source.clone());
+
+        let dir = std::env::temp_dir().join(format!("lb-ranged-eq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("track.flac");
+
+        let written = download_ranged(
+            reqwest::Client::new(),
+            url,
+            dest.clone(),
+            None,
+            64 << 20,
+        )
+        .expect("ranged download");
+        assert_eq!(written, source.len() as u64, "every byte must be accounted for");
+
+        let landed = std::fs::read(&dest).unwrap();
+        assert_eq!(landed.len(), source.len(), "size");
+        assert!(landed == source, "ranged download must reproduce the source exactly");
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The ranged downloader must reject a host with no range support rather
     /// than silently writing a partial file.
