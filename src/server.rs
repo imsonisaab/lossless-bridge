@@ -2250,4 +2250,43 @@ mod audio_sniff {
         assert!(!looks_like_audio(b""));
         assert!(!looks_like_audio(b"fLaC")); // too short to trust
     }
+
+    /// The 320 AAC body is ISO-BMFF. `ftyp` need not be the first box: a
+    /// `free`/`uuid` box may precede it, and rejecting that body is heard as
+    /// "neither lossless nor 320" even though the download was perfect.
+    #[test]
+    fn mp4_boxes_are_audio_even_when_ftyp_is_not_first() {
+        // A `free` box (8 bytes) followed by `ftyp`.
+        let mut free_then_ftyp = vec![0, 0, 0, 8];
+        free_then_ftyp.extend_from_slice(b"free");
+        free_then_ftyp.extend_from_slice(&[0, 0, 0, 0x1c]);
+        free_then_ftyp.extend_from_slice(b"ftypisom");
+        assert!(looks_like_audio(&free_then_ftyp));
+
+        // A bare `moov`-first stream is still a container, not an error page.
+        assert!(looks_like_audio(b"\0\0\0\x6cmoov\0\0\0\x68mvhd"));
+
+        // A page whose bytes happen to look like a length must not pass.
+        assert!(!looks_like_audio(b"\0\0\0\x20<html><body>nope</body></html>"));
+    }
+
+    /// A fallback play that is still starting (`LOADING`) or was displaced by a
+    /// newer /play (`SUPERSEDED`) is not a failed download: the old code
+    /// deleted the body and answered "neither lossless nor 320".
+    #[test]
+    fn fallback_play_outcomes_are_not_all_failures() {
+        assert_eq!(classify_fallback_play(Ok(())), FallbackPlay::Started);
+        assert_eq!(
+            classify_fallback_play(Err(crate::player::LOADING.to_string())),
+            FallbackPlay::Loading
+        );
+        assert_eq!(
+            classify_fallback_play(Err(crate::player::SUPERSEDED.to_string())),
+            FallbackPlay::Superseded
+        );
+        assert!(matches!(
+            classify_fallback_play(Err("decode: bad".to_string())),
+            FallbackPlay::Failed(_)
+        ));
+    }
 }

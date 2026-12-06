@@ -988,8 +988,29 @@ mod tests {
         assert!(f.exists(), "PathBuf-protected file is never deleted");
     }
 
+    /// A query for a track the library does not have must be a miss, not the
+    /// nearest fuzzy match: `/play Panga` started `Tum Hi Ho.flac`, a different
+    /// song, because a weak candidate was allowed to win.
     #[test]
-    fn lookup_deterministic_with_duplicate_titles() {        // Two files in different directories, same normalised title "kesariya".
+    fn lookup_returns_none_when_no_candidate_title_matches() {
+        let dir = tmp_dir("no_fuzzy");
+        write_flac(&dir, "Tum Hi Ho.flac", 3600);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
+        lib.refresh_now();
+
+        assert!(lib.lookup("Panga", "").is_none(), "an unrelated title must not match");
+        assert!(
+            lib.lookup("Panga", "Arijit Singh").is_none(),
+            "an artist hit must not rescue an unrelated title"
+        );
+        // The real title still resolves.
+        assert!(lib.lookup("Tum Hi Ho", "").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_deterministic_with_duplicate_titles() {
+        // Two files in different directories, same normalised title "kesariya".
         let dir = tmp_dir("dup_titles");
         write_flac(&dir, "Kesariya.flac", 3600);
         let sub = dir.join("disc2");
