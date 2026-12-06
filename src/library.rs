@@ -52,6 +52,12 @@ const VERSION_TOKENS: &[&str] = &[
 /// transfer. Deleting it mid-write costs the download and leaves a torn file.
 const MID_WRITE: Duration = Duration::from_secs(2);
 
+/// A file modified this recently is untouchable: it may be a live transfer, or
+/// the track the decoder is reading right now (a spool promoted seconds ago).
+/// Deleting the playing file is heard as 10-15 s of audio and then minutes of
+/// silence while the next /play downloads it again.
+const RECENTLY_TOUCHED: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct LocalTrack {
     pub path: PathBuf,
@@ -281,6 +287,31 @@ impl Library {
             .filter(|k| !k.is_empty())
             .collect();
 
+        // Everything the decoder might be reading: the literal stems above,
+        // the protected path's stem, and the base each variant suffix hangs
+        // off. `Kesariya-race1.flac` is a race spool of `Kesariya`, so either
+        // name protects the whole family - the window only knows the title.
+        let mut protected_stems: Vec<String> = raw.iter().map(|s| s.to_string()).collect();
+        if let Some(stem) = protect.and_then(|p| p.file_stem()).and_then(|s| s.to_str()) {
+            protected_stems.push(stem.to_string());
+            if let Some(base) = variant_base(stem) {
+                protected_stems.push(base.to_string());
+            }
+        }
+        let is_protected_stem = |stem: &str| {
+            protected_stems.iter().any(|p| {
+                if stem.eq_ignore_ascii_case(p) {
+                    return true;
+                }
+                match stem.get(..p.len()) {
+                    Some(head) if head.eq_ignore_ascii_case(p) => stem
+                        .get(p.len()..)
+                        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_')),
+                    _ => false,
+                }
+            })
+        };
+
         let doomed: Vec<(PathBuf, u64)> = {
             let idx = self.index.read();
             // Snapshot + sort: the same index state must yield the same set of
@@ -299,7 +330,9 @@ impl Library {
                     let stem = track_stem(&track.path);
                     // Stem identity: an exact filename match protects the file
                     // even when token normalisation collapses the title to "".
-                    if raw.iter().any(|r| r.eq_ignore_ascii_case(&stem)) {
+                    // Variants of a protected stem (`X-race1`, `X-retry2`) are
+                    // the same track spooled under another name.
+                    if is_protected_stem(&stem) {
                         return false;
                     }
                     let have = title_tokens(&stem);
@@ -309,6 +342,12 @@ impl Library {
                     }
                     // Never delete the file matching the playing title.
                     if !current.is_empty() && current == have {
+                        return false;
+                    }
+                    // Never delete a file touched in the last minute: it may
+                    // still be a live write, or the very file the decoder is
+                    // reading (a spool promoted a moment ago).
+                    if recently_modified(&track.path, now) {
                         return false;
                     }
                     // Never delete a file still being written.
@@ -718,6 +757,32 @@ fn track_stem(path: &Path) -> String {
         .to_string()
 }
 
+/// `Kesariya-race1` -> `Kesariya`: the base a spool-variant suffix hangs off.
+///
+/// The play path spools race attempts as `<title>-raceN.flac`; pruning by the
+/// window title alone would delete the attempt that is actually playing.
+fn variant_base(stem: &str) -> Option<&str> {
+    let lower = stem.to_ascii_lowercase();
+    for marker in ["-race", "-retry", "-attempt"] {
+        if let Some(i) = lower.find(marker) {
+            let base = stem[..i].trim_end();
+            if !base.is_empty() {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
+/// True when `path` was modified inside [`RECENTLY_TOUCHED`]. A future mtime
+/// (clock skew) counts as recent: protecting is always safer than deleting.
+fn recently_modified(path: &Path, now: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| now.duration_since(t).map(|d| d < RECENTLY_TOUCHED).unwrap_or(true))
+        .unwrap_or(false)
+}
+
 /// True when a file is still being written (a `.part` sibling or an mtime
 /// inside the last [`MID_WRITE`]).
 fn still_being_written(path: &Path, now: SystemTime) -> bool {
@@ -809,6 +874,47 @@ mod tests {
         assert_eq!(removed, 1, "only the finished file is droppable");
         assert!(dir.join("Still Downloading.flac").exists(), "mid-write file is untouchable");
         assert!(!dir.join("Old Track.flac").exists());
+    }
+
+    /// The 10-15 s-then-silence loop: the decoder is reading a race spool whose
+    /// stem (`A-race1`) is not in the window, so a title-only prune deletes the
+    /// playing file. Protecting the played path must keep it - and its family -
+    /// while the genuinely out-of-window track still goes.
+    #[test]
+    fn retain_protects_the_playing_race_variant_and_drops_the_rest() {
+        let dir = tmp_dir("retain_race_variant");
+        write_flac(&dir, "A.flac", 3600);
+        let playing = write_flac(&dir, "A-race1.flac", 3600);
+        write_flac(&dir, "B.flac", 3600);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
+        lib.refresh_now();
+
+        let removed = lib.retain_only_protected(&["A".to_string()], Some(&playing));
+
+        assert_eq!(removed, 1, "only B is outside the window");
+        assert!(playing.exists(), "the file handed to the player was deleted");
+        assert!(lib.index.read().contains_key(&playing), "it stays indexed");
+        assert!(dir.join("A.flac").exists(), "the windowed track survives");
+        assert!(!dir.join("B.flac").exists(), "the out-of-window track goes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file touched in the last minute is never pruned, even when it is past
+    /// the 2 s mid-write guard: it may be the track that just started playing.
+    #[test]
+    fn retain_never_deletes_a_file_modified_in_the_last_minute() {
+        let dir = tmp_dir("retain_recent");
+        let just_played = write_flac(&dir, "Just Played.flac", 10);
+        write_flac(&dir, "Old Track.flac", 3600);
+        let lib = Library::with_delete_root(vec![dir.clone()], Some(dir.clone()));
+        lib.refresh_now();
+
+        let removed = lib.retain_only(&["Something Else".to_string()]);
+
+        assert_eq!(removed, 1, "only the old file is droppable");
+        assert!(just_played.exists(), "a file touched 10 s ago must survive");
+        assert!(!dir.join("Old Track.flac").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

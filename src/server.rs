@@ -372,10 +372,12 @@ fn artists_of(body: &PlayBody) -> String {
 /// Drop the library entries outside `window` once playback of the chosen track
 /// has started.
 ///
-/// `matched` is the exact file the lookup picked. Its stem may not normalise to
-/// the query title (a numbered file, a "(From ...)" suffix), and `retain_only`
-/// only keeps `window[0]` verbatim - so it is appended to the window to make
-/// the file that is playing right now undeletable.
+/// `matched` is the exact file the lookup picked, or the spool that was handed
+/// to the player. Its stem may not normalise to the query title (a numbered
+/// file, a "(From ...)" suffix, a `-raceN` spool), and `retain_only` only keeps
+/// `window[0]` verbatim - so it is appended to the window AND passed as the
+/// path guard: the file the decoder is reading right now is undeletable even
+/// when its stem is a race variant the window never mentions.
 fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::Path>) {
     // Called from the main streaming path with `matched = None`, which used to
     // return immediately: the rolling window never ran and StreamCache grew.
@@ -391,7 +393,7 @@ fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::P
         // leaving the cache alone.
         return;
     }
-    let removed = st.library.retain_only(&keep);
+    let removed = st.library.retain_only_protected(&keep, matched);
     if removed > 0 {
         tracing::debug!("playback: pruned {removed} out-of-window files");
     }
@@ -1520,7 +1522,6 @@ pub async fn play(
     }
     // Keep `tmp`: it is the cache for a replay, and the rolling window removes
     // it once this track is no longer current or next.
-    let _ = &tmp;
     match result {
         Ok(()) => {}
         Err(e) if e == crate::player::SUPERSEDED => {
@@ -1558,7 +1559,11 @@ pub async fn play(
         }
     }
 
-    prune_library(&st, &window, None);
+    // The file actually handed to the player is the winning race spool
+    // (`tmp`), which may be `Kesariya-race1.flac` - not the window title. Pass
+    // it, or the prune deletes the file the decoder is reading and the track
+    // goes silent after 10-15 s.
+    prune_library(&st, &window, Some(tmp.as_path()));
 
     // Report from `res`, not from a snapshot: the audio thread sets its Meta
     // asynchronously, so a snapshot taken here can still be the empty one.

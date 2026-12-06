@@ -579,4 +579,36 @@ mod tests {
         p.stop();
         assert_eq!(p.snapshot().state, State::Idle);
     }
+
+    #[test]
+    fn halt_silences_without_bumping_the_generation() {
+        // A skip sends /control halt microseconds before /play. If halt bumped
+        // the generation, that /play would be rejected as superseded and the
+        // listener got silence. stop() MUST bump (it ends the session);
+        // halt() MUST NOT.
+        let p = Player::new();
+        let before = p.generation();
+        p.halt();
+        assert_eq!(p.generation(), before, "halt must not bump the generation");
+        assert_eq!(p.snapshot().state, State::Idle, "halt must silence the deck");
+
+        p.stop();
+        assert!(p.generation() > before, "stop must bump the generation");
+    }
+
+    #[test]
+    fn a_halted_deck_does_not_supersede_the_next_play() {
+        // The exact skip sequence: halt, then a Play stamped with the same
+        // generation the /play handler computed. It must not be treated as
+        // stale.
+        let p = Player::new();
+        let gen = p.generation();
+        p.halt();
+        // The fence the audio thread applies before touching the device.
+        assert!(
+            gen >= p.generation(),
+            "a play stamped {gen} was superseded by halt (now {})",
+            p.generation()
+        );
+    }
 }
