@@ -82,9 +82,16 @@ done
 code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "$BASE/control" \
   -H 'content-type: application/json' -d '{"action":"seek","position_ms":5000}')
 chk "control seek 200" "200" "$code"
+SAVED_VOL=$(curl -s --max-time 5 "$BASE/status" | jget "d['playback']['volume']")
 code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "$BASE/control" \
   -H 'content-type: application/json' -d '{"action":"volume","volume":1.0}')
 chk "control volume 200" "200" "$code"
+# Restore the listener's volume: this test used to leave the daemon at 100%
+# even when the user had set it to 10%.
+if [ -n "$SAVED_VOL" ]; then
+  curl -s -o /dev/null --max-time 6 -X POST "$BASE/control" \
+    -H 'content-type: application/json' -d "{\"action\":\"volume\",\"volume\":$SAVED_VOL}"
+fi
 stop
 
 echo "== nothing left playing =="
