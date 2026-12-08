@@ -677,7 +677,11 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
             }
             Cmd::Seek(ms) => {
                 if let Some(s) = sink.as_ref() {
-                    let _ = s.try_seek(Duration::from_millis(ms));
+                    // A refused seek is silent otherwise, and "seek did
+                    // nothing" is impossible to debug from the outside.
+                    if let Err(e) = s.try_seek(Duration::from_millis(ms)) {
+                        tracing::debug!("seek to {ms}ms refused: {e:?}");
+                    }
                 }
                 publish!();
             }
