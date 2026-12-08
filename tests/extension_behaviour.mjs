@@ -269,6 +269,26 @@ console.log("extension behaviour");
 }
 
 {
+  // An ad is not a song: it must never be sent to /play as a track (that makes
+  // the daemon resolve an ad title against the music catalogue).
+  const ad = {
+    uri: "spotify:ad:1234",
+    uid: "uid-ad",
+    name: "Advertisement",
+    artists: [{ name: "" }],
+    metadata: { title: "Advertisement" },
+    duration: { milliseconds: 30_000 },
+  };
+  const env = makeEnv({ item: ad });
+  await load(env);
+  await new Promise((r) => setTimeout(r, 900));
+  const plays = env.calls.filter((c) => c.path === "/play");
+  const dj = env.calls.filter((c) => c.path === "/dj/intro");
+  chk("an ad is never sent to /play as a track", plays.length === 0, `${plays.length} /play calls`);
+  chk("an ad is never announced by the DJ", dj.length === 0, `${dj.length} DJ calls`);
+}
+
+{
   // The saved volume must survive a restart, including a LOW one: the old code
   // refused to save below 0.1 and refused to restore below 0.15, so "almost
   // silent" came back as full volume next launch.
