@@ -108,9 +108,17 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
     React: { createElement: () => ({}), useState: () => [null, () => {}], useEffect: () => {} },
     ReactDOM: { render: () => {} },
   };
+  const routes = {};
   const fetch = async (url, opts) => {
-    calls.push({ path: String(url).replace("http://127.0.0.1:19840", ""), body: JSON.parse(opts?.body || "{}"), method: opts?.method });
-    return { ok: true, status: 200, json: async () => ({ ok: true, status: "playing", tier: "320 kbps AAC" }), text: async () => "{}" };
+    const p = String(url).replace("http://127.0.0.1:19840", "");
+    calls.push({ path: p, body: JSON.parse(opts?.body || "{}"), method: opts?.method });
+    const answer = (routes[p] || { ok: true, status: "playing", tier: "320 kbps AAC" });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => answer,
+      text: async () => JSON.stringify(answer),
+    };
   };
   const sandbox = {
     Spicetify,
@@ -142,7 +150,7 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   sandbox.self = sandbox;
-  return { sandbox, calls, listeners, player };
+  return { sandbox, calls, listeners, player, routes };
 }
 
 async function load(env) {
@@ -253,6 +261,22 @@ console.log("extension behaviour");
   await new Promise((r) => setTimeout(r, 30));
   const playsAfterStall = env.calls.filter((c) => c.path === "/play").length;
   chk("a genuine stall is still healed", playsAfterStall > playsAfterNav, `${playsAfterNav} -> ${playsAfterStall}`);
+}
+
+{
+  // A daemon that says "loading" is alive, not dead. Treating it as dead made
+  // the extension re-fire /play every few seconds, and each re-fire aborted the
+  // one before it - the "play, then instantly pause, forever" loop.
+  const env = makeEnv();
+  env.routes["/status"] = {
+    daemon: "spotify-lossless-bridge",
+    playback: { state: "loading", time: 12.0 },
+    current: { track_uri: "spotify:track:test1" },
+  };
+  const bridge = await load(env);
+  await new Promise((r) => setTimeout(r, 2600));
+  const replays = env.calls.filter((c) => c.path === "/play").length;
+  chk("a 'loading' daemon is not treated as dead", replays <= 1, `${replays} /play calls`);
 }
 
 {
