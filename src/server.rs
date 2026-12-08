@@ -560,6 +560,9 @@ static NO_LOSSLESS: once_cell::sync::Lazy<
 > = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(Vec::new()));
 
 /// A body the host actively refused is not coming back soon.
+/// Upper bound on remembered "no lossless for this" entries.
+const NO_LOSSLESS_MAX: usize = 512;
+
 const NO_LOSSLESS_TTL_WRONG_BODY: Duration = Duration::from_secs(30 * 60);
 /// A stall may just be a bad minute on the host: forget it sooner.
 const NO_LOSSLESS_TTL_STALLED: Duration = Duration::from_secs(10 * 60);
@@ -574,6 +577,12 @@ fn mark_no_lossless(title: &str, artist: &str, ttl: Duration) {
     let now = std::time::Instant::now();
     list.retain(|(_, at, t)| now.duration_since(*at) < *t);
     if !list.iter().any(|(k, _, _)| *k == key) {
+        // A hard cap: a long session can name thousands of tracks, and the
+        // entries expire anyway - keeping the oldest ones is never useful.
+        // Dropping the oldest first keeps the newest (most relevant) memory.
+        while list.len() >= NO_LOSSLESS_MAX {
+            list.remove(0);
+        }
         list.push((key, now, ttl));
     }
 }
@@ -2568,6 +2577,19 @@ mod tests {
             resp.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
             Some(SPOTIFY_ORIGIN)
         );
+    }
+
+    /// The "no lossless" memory is bounded: a long session names thousands of
+    /// tracks, and an unbounded list grows for the whole run.
+    #[test]
+    fn no_lossless_memory_is_bounded() {
+        for i in 0..(NO_LOSSLESS_MAX + 50) {
+            mark_no_lossless(&format!("Track {i}"), "Artist", Duration::from_secs(600));
+        }
+        let len = NO_LOSSLESS.lock().len();
+        assert!(len <= NO_LOSSLESS_MAX, "the list must stay bounded, got {len}");
+        // The newest entries are the ones kept.
+        assert!(is_known_no_lossless(&format!("Track {}", NO_LOSSLESS_MAX + 49), "Artist"));
     }
 
     /// The keep set is what protects files from deletion, so its edges matter:
