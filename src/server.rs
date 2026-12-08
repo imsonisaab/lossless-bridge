@@ -631,13 +631,22 @@ fn cache_stem(title: &str, artist: &str) -> String {
         .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
         .collect();
     let safe = safe.trim();
-    if safe.chars().count() <= 120 {
+    // The limit that matters is BYTES (255 on most file systems), not chars: a
+    // 120-char Devanagari title is ~360 bytes and the open would fail.
+    if safe.len() <= 120 {
         return safe.to_string();
     }
     // Cut, but keep the name distinct: a plain truncation gave two different
     // long titles the SAME cache file. A stable hash of the full title is
     // appended so they stay apart.
-    let head: String = safe.chars().take(100).collect();
+    // Cut on a char boundary and stay well inside the byte budget.
+    let mut head = String::new();
+    for c in safe.chars() {
+        if head.len() + c.len_utf8() > 100 {
+            break;
+        }
+        head.push(c);
+    }
     let mut h: u64 = 1469598103934665603; // FNV-1a
     for b in ident.as_bytes() {
         h ^= *b as u64;
@@ -2702,6 +2711,12 @@ mod tests {
             cache_stem(&format!("{}Y", "A".repeat(399)), ""),
             "a truncation collision would serve one track's bytes for another"
         );
+        // The OS limit is in BYTES: a long Devanagari title is few chars but
+        // hundreds of bytes, and used to overflow the file name.
+        let hindi = cache_stem(&"क".repeat(400), "");
+        assert!(hindi.len() <= 120, "bytes, not chars: got {}", hindi.len());
+        // Still valid UTF-8 on a char boundary (no broken multi-byte cut).
+        assert!(std::str::from_utf8(hindi.as_bytes()).is_ok());
         // Same title, different artist: two recordings, two cache files.
         assert_ne!(
             cache_stem("Intro", "Artist A"),
