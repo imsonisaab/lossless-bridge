@@ -294,7 +294,22 @@ async fn race_resolve(
             None => crate::monochrome::search(client, &query, duration_ms, artist, title).await,
         }
     };
-    match tokio::time::timeout(Duration::from_millis(9000), search).await {
+    bounded_resolve(RESOLVE_BUDGET, title, search).await
+}
+
+/// How long the catalogue search may take before playback gives up on lossless.
+const RESOLVE_BUDGET: Duration = Duration::from_millis(9000);
+
+/// Run `search` with a deadline.
+///
+/// Split from `race_resolve` so the timeout itself can be tested without a
+/// network: a search that never answers must yield `None` (so the 320 path
+/// starts), and one that answers in time must be passed through untouched.
+async fn bounded_resolve<F>(budget: Duration, title: &str, search: F) -> Option<Resolved>
+where
+    F: std::future::Future<Output = Option<Resolved>>,
+{
+    match tokio::time::timeout(budget, search).await {
         Ok(r) => r,
         Err(_) => {
             tracing::info!("resolve: monochrome timed out for {title}");
@@ -2409,6 +2424,26 @@ mod tests {
         let hit = cached_320(&title, 200_000);
         assert_eq!(hit.map(|b| b.len()), Some(100 * 1024), "the matching track is served");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A catalogue search that never answers must not hold playback: the
+    /// deadline turns it into `None`, which lets the 320 path start.
+    #[tokio::test]
+    async fn a_slow_resolve_times_out() {
+        let never = std::future::pending::<Option<Resolved>>();
+        let started = std::time::Instant::now();
+        let out = bounded_resolve(Duration::from_millis(30), "Test", never).await;
+        assert!(out.is_none(), "a hung search resolves to nothing");
+        assert!(started.elapsed() < Duration::from_secs(2), "it must give up on time");
+    }
+
+    /// A search that answers in time is passed through untouched.
+    #[tokio::test]
+    async fn a_fast_resolve_is_returned() {
+        let hit = Resolved::new("http://x/y.flac", "lossless", "FLAC", 0, "local");
+        let quick = async { Some(hit) };
+        let out = bounded_resolve(Duration::from_secs(5), "Test", quick).await;
+        assert_eq!(out.map(|r| r.codec), Some("FLAC".to_string()));
     }
 
     /// The extension reads these fields by name: `daemon` to know it is us,
