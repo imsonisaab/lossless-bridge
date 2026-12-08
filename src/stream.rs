@@ -274,6 +274,12 @@ impl Read for Growing {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                // Stop the writer too: nobody will read the rest, and leaving
+                // it running drains the host into an unlinked inode for up to
+                // the full request timeout (same rule as the prime wait).
+                if let Some(c) = p.cancel.clone() {
+                    c.store(true, Ordering::SeqCst);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "spool made no progress",
