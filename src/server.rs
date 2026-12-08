@@ -336,21 +336,21 @@ pub struct PlayBody {
     isrc: Option<String>,
     #[serde(default)]
     artists: Option<Vec<serde_json::Value>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_ms")]
     duration_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_ms")]
     duration: Option<u64>,
     /// Lenient on purpose: the extension reports Spotify's progress, which can
     /// be fractional. A strict u64 would reject the WHOLE request with 422 and
     /// the extension would read that as "daemon offline".
     #[serde(default, deserialize_with = "lenient_ms")]
     position_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_ms")]
     play_seq: Option<u64>,
     /// Accepted from the extension and intentionally unused: rodio plays one
     /// sink at a time and a real crossfade needs two. Kept so the JSON body the
     /// extension sends still deserialises.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_ms")]
     #[allow(dead_code)]
     crossfade_ms: Option<u64>,
     /// Spotify's track URI (spotify:track:...). Echoed back in /status so the
@@ -2758,6 +2758,23 @@ mod contract_tests {
         assert_eq!(r.status(), StatusCode::OK, "a fraction must not be a 400");
         let v = body_json(r).await;
         // Whatever happens to the track, the answer is a contract shape.
+        assert!(v["status"].is_string(), "got {v}");
+    }
+
+    /// Every millisecond/counter field the extension sends tolerates a float:
+    /// one strict field rejects the whole body (422) and the extension reports
+    /// the daemon as offline.
+    #[tokio::test]
+    async fn play_accepts_fractional_metadata() {
+        let r = test_router()
+            .oneshot(Request::builder().method("POST").uri("/play")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"title":"Nothing","artist":"Nobody","duration_ms":180000.7,"position_ms":12.9,"play_seq":3.0,"crossfade_ms":2800.5}"#,
+                )).unwrap())
+            .await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "a fraction must not be a 422");
+        let v = body_json(r).await;
         assert!(v["status"].is_string(), "got {v}");
     }
 
