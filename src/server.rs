@@ -751,7 +751,9 @@ fn cached_320(title: &str, artist: &str, duration_ms: u32) -> Option<Vec<u8>> {
     let path = cached_320_path(title, artist);
     let bytes = std::fs::read(&path).ok()?;
     // An MP4 starts with an ftyp box; anything else is a partial or an error page.
-    if bytes.len() < 64 * 1024 || !bytes.windows(4).take(64).any(|w| w == b"ftyp") {
+    // 256 bytes, not 64: a free/wide/uuid box may precede ftyp, and deleting a
+    // valid download because its ftyp sat at byte 70 wastes the whole transfer.
+    if bytes.len() < 64 * 1024 || !bytes.windows(4).take(256).any(|w| w == b"ftyp") {
         let _ = std::fs::remove_file(&path);
         return None;
     }
