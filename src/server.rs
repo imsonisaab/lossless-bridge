@@ -939,7 +939,13 @@ pub async fn play(
     let title = first_string(body.title.clone(), body.name.clone());
     let artist = artists_of(&body);
     let isrc = body.isrc.as_deref();
-    let duration_ms = body.duration_ms.or(body.duration).unwrap_or(0) as u32;
+    // Saturating, not `as u32`: a wrapped duration (5e9 -> 705e6) would make the
+    // matcher compare against the wrong length and pick the wrong recording.
+    let duration_ms = body
+        .duration_ms
+        .or(body.duration)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
     let position_ms = body.position_ms.unwrap_or(0);
 
     if title.is_empty() {
