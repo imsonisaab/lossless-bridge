@@ -1915,7 +1915,9 @@ pub struct ControlBody {
     action: String,
     #[serde(default)]
     volume: Option<f32>,
-    #[serde(default)]
+    /// Lenient like /play's: the extension seeks to Spotify's progress, which
+    /// can be fractional, and a 422 here means the seek silently never happens.
+    #[serde(default, deserialize_with = "lenient_ms")]
     position_ms: Option<u64>,
 }
 
@@ -2776,6 +2778,20 @@ mod contract_tests {
         assert_eq!(r.status(), StatusCode::OK, "a fraction must not be a 422");
         let v = body_json(r).await;
         assert!(v["status"].is_string(), "got {v}");
+    }
+
+    /// A seek carries Spotify's progress, which can be fractional: a strict u64
+    /// here turns every seek into a 422 and the bridge never moves the deck.
+    #[tokio::test]
+    async fn control_accepts_a_fractional_seek() {
+        let r = test_router()
+            .oneshot(Request::builder().method("POST").uri("/control")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"seek","position_ms":1234.5}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "a fraction must not be a 422");
+        let v = body_json(r).await;
+        assert_eq!(v["ok"], true, "got {v}");
     }
 
     /// /status must always be readable JSON with the fields the badge reads.
