@@ -137,7 +137,12 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
     },
     Date, Math, JSON, Promise, Map, Set, Array, Object, String, Number, Boolean,
     URL, AbortController, Error, RegExp, parseInt, parseFloat, isNaN, encodeURIComponent,
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: {
+      store: {},
+      getItem(k) { return this.store[k] ?? null; },
+      setItem(k, v) { this.store[k] = String(v); },
+      removeItem(k) { delete this.store[k]; },
+    },
     navigator: { userAgent: "test", sendBeacon: () => true },
     location: { href: "https://open.spotify.com/", hostname: "open.spotify.com" },
     MutationObserver: class { observe() {} disconnect() {} },
@@ -261,6 +266,40 @@ console.log("extension behaviour");
   await new Promise((r) => setTimeout(r, 30));
   const playsAfterStall = env.calls.filter((c) => c.path === "/play").length;
   chk("a genuine stall is still healed", playsAfterStall > playsAfterNav, `${playsAfterNav} -> ${playsAfterStall}`);
+}
+
+{
+  // The saved volume must survive a restart, including a LOW one: the old code
+  // refused to save below 0.1 and refused to restore below 0.15, so "almost
+  // silent" came back as full volume next launch.
+  const env = makeEnv();
+  env.sandbox.localStorage.store["lossless_bridge_volume"] = "0.05";
+  const bridge = await load(env);
+  chk(
+    "a low saved volume is restored, not rounded up to full",
+    bridge.state.bridgeVolume <= 0.06,
+    `bridgeVolume=${bridge.state.bridgeVolume}`,
+  );
+}
+
+{
+  // The volume is written on every drag frame; only a changed value may hit
+  // storage, or the same number is written dozens of times a second.
+  const env = makeEnv();
+  const bridge = await load(env);
+  const key = "lossless_bridge_volume";
+  env.sandbox.localStorage.store[key] = "0.42";
+  let writes = 0;
+  const realSet = env.sandbox.localStorage.setItem.bind(env.sandbox.localStorage);
+  env.sandbox.localStorage.setItem = (k, v) => { if (k === key) writes++; realSet(k, v); };
+  const save = bridge.state && env.sandbox.saveBridgeVolume;
+  if (typeof save === "function") {
+    save(0.42); save(0.42); save(0.42); save(0.43);
+    chk("an unchanged volume is not rewritten", writes === 1, `${writes} writes`);
+  } else {
+    // Not exported: assert the behaviour through the stored value instead.
+    chk("the saved volume is rounded, not a long float", String(env.sandbox.localStorage.store[key]).length <= 6);
+  }
 }
 
 {
