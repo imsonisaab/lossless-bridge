@@ -18,7 +18,13 @@ curl -s --max-time 5 http://127.0.0.1:19840/health
 echo
 
 echo "== 4/6 live e2e (shell) =="
-bash tests/e2e_daemon.sh
+# The e2e step really plays a track. On a machine where that must not happen
+# (someone asleep, a shared room), skip it explicitly instead of trusting mute.
+if [ "${LOSSLESS_SKIP_E2E:-0}" = "1" ]; then
+  echo "   skipped (LOSSLESS_SKIP_E2E=1)"
+else
+  bash tests/e2e_daemon.sh
+fi
 
 echo "== 5/6 live e2e (extension contract, node) =="
 node tests/contract_node.mjs
