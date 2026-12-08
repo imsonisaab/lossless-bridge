@@ -1310,6 +1310,15 @@ pub fn download_ranged(
         let written = Arc::clone(&written);
         let failure = Arc::clone(&failure);
         handles.push(std::thread::spawn(move || {
+            // One runtime per worker, not one per chunk: a 65 MB body is eight
+            // chunks per worker, and each runtime costs threads and a reactor.
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("no runtime: {e}"));
+                    return;
+                }
+            };
             loop {
                 if cancelled(&cancel) {
                     return;
@@ -1323,13 +1332,6 @@ pub fn download_ranged(
                 }
                 let end = (start + CHUNK).min(total) - 1;
 
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("no runtime: {e}"));
-                        return;
-                    }
-                };
                 let got: std::result::Result<u64, String> = rt.block_on(async {
                     let resp = client
                         .get(&url)
