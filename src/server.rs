@@ -552,6 +552,26 @@ fn warm_cached_flac_path(path: &std::path::Path, duration_ms: u32) -> Option<(Ve
     Some((bytes, depth, rate))
 }
 
+/// The first `n` bytes of a file, or empty when it cannot be read.
+///
+/// Used to judge a body that is still downloading: the container magic sits in
+/// the head, so there is no reason to wait for the whole file before deciding.
+fn read_head(path: &std::path::Path, n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let mut buf = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match f.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(got);
+    buf
+}
+
 /// A finished 320 AAC from an earlier play.
 ///
 /// The 320 path used to delete its temp file right after handing the bytes to
@@ -1525,20 +1545,26 @@ pub async fn play(
                 );
             }
             // P1-6: Condvar wait off the tokio worker.
-            let fb_done = {
+            // Only a prime is needed to start: waiting for the WHOLE file is
+            // what made the first seconds of every 320 track silent ("2 second
+            // rukta hai, phir chalta hai"). Growing blocks per read until the
+            // bytes exist, so the player can decode while the rest arrives.
+            let fb_primed = {
                 let p = fb_prog.clone();
                 tokio::task::spawn_blocking(move || {
-                    crate::stream::Growing::wait_complete(&p, Duration::from_secs(20))
+                    crate::stream::Growing::wait_primed(&p, Duration::from_secs(8))
                 })
                 .await
                 .unwrap_or(false)
             };
-            if fb_done {
-                if let Ok(bytes) = std::fs::read(&fb_dest) {
-                    if !looks_like_audio(&bytes) {
+            if fb_primed {
+                // The head decides whether this is audio at all; the rest is
+                // streamed in as it lands.
+                let head = read_head(&fb_dest, 64 * 1024);
+                if !head.is_empty() && !looks_like_audio(&head) {
                         tracing::warn!(
-                            "playback: 320 body for {title} is not audio ({} bytes)",
-                            bytes.len()
+                            "playback: 320 body for {title} is not audio ({} head bytes)",
+                            head.len()
                         );
                         let _ = std::fs::remove_file(&fb_dest);
                         return (
@@ -1550,7 +1576,7 @@ pub async fn play(
                             })),
                         );
                     }
-                    if !bytes.is_empty() {
+                    {
                         let fb_meta = Meta {
                             track_uri: track_uri.clone(),
                             title: title.clone(),
@@ -1563,13 +1589,18 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let outcome = classify_fallback_play(st.player.play_with_gen(
-                            bytes,
-                            fb_meta,
-                            position_ms,
-                            play_generation,
-                        ));
-                        let _ = std::fs::remove_file(&fb_dest);
+                        let stream = crate::stream::Growing::open(&fb_dest, fb_prog.clone());
+                        let outcome = match stream {
+                            Some(growing) => classify_fallback_play(st.player.play_source_with_gen(
+                                Box::new(growing),
+                                fb_meta,
+                                position_ms,
+                                play_generation,
+                            )),
+                            None => FallbackPlay::Failed("spool not readable".into()),
+                        };
+                        // The spool is the cache now: the rolling window
+                        // removes it once the track is no longer current.
                         match outcome {
                             FallbackPlay::Started => {
                                 tracing::info!("playback: falling back to {} for {title}", fb.quality_label());
@@ -1617,7 +1648,6 @@ pub async fn play(
                         }
                     }
                 }
-            }
             let _ = std::fs::remove_file(&fb_dest);
         }
         // Last chance: the prefetched bundle may be missing or not audio

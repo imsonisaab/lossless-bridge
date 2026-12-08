@@ -98,6 +98,22 @@ impl Growing {
     /// A short error body (Monochrome serves 1-2 KB of HTML/JSON on a miss)
     /// or a stalled host that drips < PRIME_BYTES within the budget is rejected
     /// cleanly so playback can fall back instead of playing 1s and stalling.
+    /// Open an already-spooling body as a reader.
+    ///
+    /// The player can then decode while the download continues: `read` blocks
+    /// until the bytes it asks for exist. `None` when the file cannot be opened,
+    /// so a caller falls back instead of panicking.
+    pub fn open(path: &Path, shared: Arc<(Mutex<Progress>, Condvar)>) -> Option<Growing> {
+        let file = File::open(path).ok()?;
+        Some(Growing {
+            file: Some(file),
+            path: path.to_path_buf(),
+            shared,
+            pos: 0,
+            writer: None,
+        })
+    }
+
     pub fn wait_primed_flac(
         shared: &Arc<(Mutex<Progress>, Condvar)>,
         path: &Path,
