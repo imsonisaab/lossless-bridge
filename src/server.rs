@@ -212,8 +212,33 @@ pub struct ResolveQuery {
     artist: Option<String>,
     #[serde(default)]
     isrc: Option<String>,
-    #[serde(default)]
+    /// A query string carries whatever the client wrote, and the extension
+    /// sends Spotify's duration, which can be fractional. A strict u32 rejects
+    /// the whole request (400) instead of just rounding.
+    #[serde(default, deserialize_with = "lenient_ms_query")]
     duration_ms: u32,
+}
+
+/// The query-string form of [`lenient_ms`]: same tolerance, a u32 result.
+fn lenient_ms_query<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    let ms = match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)),
+        Some(serde_json::Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64),
+        _ => None,
+    };
+    Ok(ms.unwrap_or(0).min(u32::MAX as u64) as u32)
 }
 
 pub async fn resolve(
@@ -2799,6 +2824,19 @@ mod contract_tests {
         assert_eq!(r.status(), StatusCode::OK, "a fraction must not be a 422");
         let v = body_json(r).await;
         assert_eq!(v["ok"], true, "got {v}");
+    }
+
+    /// /resolve carries the same fragile numbers as /play, in the QUERY string:
+    /// a fractional duration must not reject the whole request.
+    #[tokio::test]
+    async fn resolve_accepts_a_fractional_duration() {
+        let r = test_router()
+            .oneshot(Request::builder().uri("/resolve?title=Nothing&artist=Nobody&duration_ms=282000.4")
+                .body(Body::empty()).unwrap())
+            .await.unwrap();
+        // 404 just means the made-up track did not resolve; what matters is
+        // that the query parsed (a strict u32 answered 400).
+        assert_ne!(r.status(), StatusCode::BAD_REQUEST, "a fraction must not be a 400");
     }
 
     /// /status must always be readable JSON with the fields the badge reads.
