@@ -163,7 +163,9 @@ pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         pid: std::process::id(),
         uptime_s: st.started.elapsed().as_secs(),
         enabled: true,
-        volume: 1.0,
+        // The deck's real level, not a placeholder: a hardcoded 1.0 told any
+        // reader the volume was full while it could be muted.
+        volume: st.player.snapshot_shared().volume,
         output_mode: out.mode.as_str().into(),
         output_device: out.device.clone(),
         player: "internal",
@@ -2571,7 +2573,12 @@ mod tests {
             v["current"].is_null() || v["current"]["track_uri"].is_string(),
             "current must be null or carry track_uri: {v}"
         );
+        // The top-level volume is the deck's real level, not a placeholder.
         assert!(v["volume"].is_number(), "volume is mirrored into the slider: {v}");
+        assert_eq!(
+            v["volume"], v["playback"]["volume"],
+            "the two volume fields must agree: {v}"
+        );
     }
 
     /// The DJ routes are what the extension's DJ toggle talks to, so their
