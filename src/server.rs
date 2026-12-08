@@ -1665,17 +1665,19 @@ pub async fn play(
             let (_r, prog2, _p2) =
                 crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, dest2.clone());
             // P1-6: Condvar wait off the tokio worker.
-            let p2_done = {
+            let p2_primed = {
                 let p = prog2.clone();
                 tokio::task::spawn_blocking(move || {
-                    crate::stream::Growing::wait_complete(&p, Duration::from_secs(20))
+                    crate::stream::Growing::wait_primed(&p, Duration::from_secs(8))
                 })
                 .await
                 .unwrap_or(false)
             };
-            if p2_done {
-                if let Ok(bytes) = std::fs::read(&dest2) {
-                    if looks_like_audio(&bytes) {
+            if p2_primed {
+                // The same start-while-downloading rule as the first 320 path:
+                // waiting for the whole file is the silence at the start.
+                let head = read_head(&dest2, 64 * 1024);
+                if looks_like_audio(&head) {
                         let fb_meta = Meta {
                             track_uri: track_uri.clone(),
                             title: title.clone(),
@@ -1688,13 +1690,15 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let outcome = classify_fallback_play(st.player.play_with_gen(
-                            bytes,
-                            fb_meta,
-                            position_ms,
-                            play_generation,
-                        ));
-                        let _ = std::fs::remove_file(&dest2);
+                        let outcome = match crate::stream::Growing::open(&dest2, prog2.clone()) {
+                            Some(growing) => classify_fallback_play(st.player.play_source_with_gen(
+                                Box::new(growing),
+                                fb_meta,
+                                position_ms,
+                                play_generation,
+                            )),
+                            None => FallbackPlay::Failed("late 320 spool not readable".into()),
+                        };
                         match outcome {
                             FallbackPlay::Started => {
                                 tracing::info!("playback: late 320 save for {title} ({})", fb.quality_label());
@@ -1739,7 +1743,6 @@ pub async fn play(
                     } else {
                         tracing::warn!("playback: late 320 body for {title} was not audio");
                     }
-                }
             }
             let _ = std::fs::remove_file(&dest2);
         }
