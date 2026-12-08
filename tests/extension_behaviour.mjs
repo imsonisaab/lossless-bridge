@@ -159,7 +159,15 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
 }
 
 async function load(env) {
-  const src = readFileSync(EXT, "utf8");
+  let src;
+  try {
+    src = readFileSync(EXT, "utf8");
+  } catch (e) {
+    // A missing extension is a setup mistake, not a test failure: say where it
+    // was expected instead of dumping a node:fs stack trace.
+    console.error(`cannot read the extension at ${EXT}\n  (set LOSSLESS_EXT to point at lossless-bridge.js)`);
+    process.exit(2);
+  }
   const ctx = createContext(env.sandbox);
   try {
     runInContext(src, ctx, { filename: "lossless-bridge.js", timeout: 10_000 });
