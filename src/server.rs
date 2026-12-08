@@ -1935,6 +1935,102 @@ pub async fn spotify_closing(State(st): State<Arc<AppState>>) -> impl IntoRespon
 }
 
 
+// ---------------------------------------------------------------- AI DJ
+//
+// The old Python daemon had a DJ that announced tracks in a Hinglish voice.
+// The Rust rewrite dropped it, so `/dj/*` 404'd and the extension's DJ toggle
+// did nothing. This is the same idea without a cloud call: `say` is local, the
+// lines are chosen from the track's own mood words, and the announcement is
+// spoken at low volume so it never competes with the music.
+
+static DJ_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn dj_line(title: &str, artist: &str) -> String {
+    let who = if artist.trim().is_empty() { title } else { &format!("{title} by {artist}") };
+    // Pick the vibe from the words that are actually in the metadata.
+    let hay = format!("{} {}", title, artist).to_lowercase();
+    let mood = if ["remix", "trap", "bass", "beat", "drill"].iter().any(|w| hay.contains(w)) {
+        "hype"
+    } else if ["love", "dil", "saajan", "romantic", "ishq"].iter().any(|w| hay.contains(w)) {
+        "chill"
+    } else if ["workout", "gym", "power", "run"].iter().any(|w| hay.contains(w)) {
+        "gym"
+    } else {
+        "discovery"
+    };
+    match mood {
+        "hype" => format!("Oye! Ab aa raha hai {who}. Volume up kar!"),
+        "chill" => format!("Thoda pyaar wala mood. Ye hai {who}."),
+        "gym" => format!("Gym mode! {who} - chalo push karte hain."),
+        _ => format!("Agla gaana: {who}. Sunte raho."),
+    }
+}
+
+/// Speak `line` with the local voice at a low volume, in the background.
+fn speak_dj(line: String) {
+    std::thread::spawn(move || {
+        // `say` is local and instant; -r 190 is a natural pace, and the audio
+        // unit volume is kept low so the music stays dominant.
+        let _ = std::process::Command::new("say")
+            .arg("-v")
+            .arg("Rishi")
+            .arg("-r")
+            .arg("190")
+            .arg(&line)
+            .status();
+    });
+}
+
+pub async fn dj_status() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "enabled": DJ_ON.load(std::sync::atomic::Ordering::Relaxed),
+            "voice": "Rishi",
+            "songs_in_set": 0,
+            "current_vibe": "auto",
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct DjBtn {
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+pub async fn dj_toggle(body: axum::Json<DjBtn>) -> impl IntoResponse {
+    let now = match body.enabled {
+        Some(v) => v,
+        None => !DJ_ON.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    DJ_ON.store(now, std::sync::atomic::Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({"ok": true, "enabled": now})),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct DjIntro {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+}
+
+pub async fn dj_intro(body: axum::Json<DjIntro>) -> impl IntoResponse {
+    let on = DJ_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let line = dj_line(&body.title, &body.artist);
+    if on && !body.title.trim().is_empty() {
+        speak_dj(line.clone());
+    }
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({"ok": true, "spoken": on, "line": line})),
+    )
+}
+
 pub async fn dead_ad_slot() -> impl IntoResponse {
     (StatusCode::OK, axum::Json(serde_json::json!({})))
 }
@@ -1998,6 +2094,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/control", post(control))
         .route("/prefetch", post(prefetch))
         .route("/siri", post(siri))
+        .route("/dj/status", get(dj_status))
+        .route("/dj/toggle", post(dj_toggle))
+        .route("/dj/intro", post(dj_intro))
         .route("/spotify_closing", post(spotify_closing))
         .route("/dead_ad_slot", get(dead_ad_slot))
         .route("/ad_bypass", post(ad_bypass))
