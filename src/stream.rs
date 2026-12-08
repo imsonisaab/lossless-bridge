@@ -1379,18 +1379,34 @@ pub fn download_ranged(
             }
         }));
     }
+    let mut worker_panicked = false;
     for h in handles {
-        let _ = h.join();
+        if h.join().is_err() {
+            worker_panicked = true;
+        }
     }
     if let Some(e) = failure.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         let _ = std::fs::remove_file(&dest);
         return Err(e);
     }
+    if worker_panicked {
+        // A panicked worker wrote nothing more: the pre-allocated file would
+        // keep a hole of zeros there and still look complete.
+        let _ = std::fs::remove_file(&dest);
+        return Err("a download worker panicked".into());
+    }
     if cancelled(&cancel) {
         let _ = std::fs::remove_file(&dest);
         return Err("cancelled".into());
     }
-    Ok(written.load(Ordering::Relaxed))
+    let got = written.load(Ordering::Relaxed);
+    if got != total {
+        // The file was pre-allocated with set_len(total): a missing slice is a
+        // hole that reads as silence, not an error. Never report success.
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("incomplete body: {got} of {total} bytes"));
+    }
+    Ok(got)
 }
 
 #[cfg(test)]
@@ -1469,6 +1485,52 @@ mod ranged {
             }
         });
         (format!("http://{addr}/track.flac"), handle)
+    }
+
+    /// A host that advertises ranges but delivers SHORT slices must be an
+    /// error, not a success: the file is pre-allocated, so a missing slice is
+    /// a hole of zeros that decodes as silence with no error anywhere.
+    #[test]
+    fn a_short_range_body_is_never_reported_as_success() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = vec![7u8; 3 << 20];
+        let full_len = source.len();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(64).flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let req = String::from_utf8_lossy(&buf).to_string();
+                if req.starts_with("HEAD") {
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {full_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    );
+                } else {
+                    // Promise a full range, deliver a short body.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/1\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.write_all(&[1u8; 100]);
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("lb-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("short.flac");
+        let r = download_ranged(
+            reqwest::Client::new(),
+            format!("http://{addr}/x.flac"),
+            dest.clone(),
+            None,
+            64 << 20,
+        );
+        assert!(r.is_err(), "a short body must fail, got {r:?}");
+        assert!(!dest.exists(), "the incomplete file must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(handle);
     }
 
     /// A ranged download must land EVERY byte of the source, in order.
