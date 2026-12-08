@@ -97,6 +97,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Arc<Self> {
+        Self::with_library_root(std::env::var("LOSSLESS_LIBRARY").ok().map(std::path::PathBuf::from))
+    }
+
+    /// Build the state against an explicit library root.
+    ///
+    /// Tests pass a temp directory: the real one indexes the listener's cache,
+    /// so a test could otherwise read (or delete) real files and its result
+    /// would depend on whatever happened to be on disk.
+    pub fn with_library_root(root_override: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             client: crate::http_client(),
             output: RwLock::new(OutputState::default()),
@@ -111,11 +120,12 @@ impl AppState {
                 // The library may INDEX a user's downloads folder, but it may
                 // only ever DELETE inside the bridge's own cache. Conflating
                 // the two let pruning unlink the user's own files.
-                let root = std::path::PathBuf::from(
-                    std::env::var("LOSSLESS_LIBRARY").unwrap_or_else(|_| {
-                        format!("{}/.local/slskd/downloads", std::env::var("HOME").unwrap_or_default())
-                    }),
-                );
+                let root = root_override.clone().unwrap_or_else(|| {
+                    std::path::PathBuf::from(format!(
+                        "{}/.local/slskd/downloads",
+                        std::env::var("HOME").unwrap_or_default()
+                    ))
+                });
                 let cache = root.join("StreamCache");
                 crate::library::Library::with_delete_root(vec![root], Some(cache))
             },
@@ -2451,7 +2461,15 @@ mod tests {
     use tower::ServiceExt; // tower 0.5 `util` feature: oneshot
 
     fn test_router() -> Router {
-        router(AppState::new())
+        // A private, empty library: no test may touch the listener's cache.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lb-test-lib-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        router(AppState::with_library_root(Some(dir)))
     }
 
     /// A cached 320 may only be served when it is really the same recording.
@@ -2771,7 +2789,15 @@ mod contract_tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
-        router(AppState::new())
+        // A private, empty library: no test may touch the listener's cache.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lb-test-lib-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        router(AppState::with_library_root(Some(dir)))
     }
 
     async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -2950,7 +2976,15 @@ mod resolve_contract_tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
-        router(AppState::new())
+        // A private, empty library: no test may touch the listener's cache.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lb-test-lib-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        router(AppState::with_library_root(Some(dir)))
     }
 
     async fn body_text(resp: axum::response::Response) -> String {
