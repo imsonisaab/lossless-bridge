@@ -614,8 +614,15 @@ fn is_known_no_lossless(title: &str, artist: &str) -> bool {
 /// walk out of the cache directory with `..` or `/`), and the result is capped -
 /// a 300-character title made the file name exceed the OS limit, the open failed
 /// and the track could never play.
-fn cache_stem(title: &str) -> String {
-    let safe: String = title
+fn cache_stem(title: &str, artist: &str) -> String {
+    // Title AND artist: two different recordings can share a title (a cover, a
+    // remix, "Intro"), and keying on the title alone made them one cache file.
+    let ident = if artist.trim().is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} - {artist}")
+    };
+    let safe: String = ident
         .chars()
         .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
         .collect();
@@ -628,7 +635,7 @@ fn cache_stem(title: &str) -> String {
     // appended so they stay apart.
     let head: String = safe.chars().take(100).collect();
     let mut h: u64 = 1469598103934665603; // FNV-1a
-    for b in title.as_bytes() {
+    for b in ident.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(1099511628211);
     }
@@ -637,9 +644,9 @@ fn cache_stem(title: &str) -> String {
 
 /// Where a streamed FLAC lands: one stable path per title so a prefetch and a
 /// later `/play` find the same file.
-fn stream_cache_path(title: &str) -> std::path::PathBuf {
+fn stream_cache_path(title: &str, artist: &str) -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
-    let safe = cache_stem(title);
+    let safe = cache_stem(title, artist);
     std::path::PathBuf::from(format!(
         "{home}/.local/slskd/downloads/StreamCache/{}.flac",
         safe.trim()
@@ -654,8 +661,8 @@ fn stream_cache_path(title: &str) -> std::path::PathBuf {
 /// same body all over again. On a host that needs 10 s to produce its first
 /// 64 KB that is the difference between an instant lossless start and a 320
 /// fallback the listener never asked for.
-fn warm_cached_flac(title: &str, duration_ms: u32) -> Option<(Vec<u8>, u8, u32)> {
-    warm_cached_flac_path(&stream_cache_path(title), duration_ms)
+fn warm_cached_flac(title: &str, artist: &str, duration_ms: u32) -> Option<(Vec<u8>, u8, u32)> {
+    warm_cached_flac_path(&stream_cache_path(title, artist), duration_ms)
 }
 
 /// Verify one cache file against the track that was asked for. Split out from
@@ -718,17 +725,17 @@ fn read_head(path: &std::path::Path, n: usize) -> Vec<u8> {
 /// hai, phir wapas 0 se". The file is now kept under one stable path per title
 /// and validated like the FLAC cache: right container, big enough, and the
 /// duration must match the track that was asked for.
-fn cached_320_path(title: &str) -> std::path::PathBuf {
+fn cached_320_path(title: &str, artist: &str) -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
-    let safe = cache_stem(title);
+    let safe = cache_stem(title, artist);
     std::path::PathBuf::from(format!(
         "{home}/.local/slskd/downloads/StreamCache/{}.m4a",
         safe.trim()
     ))
 }
 
-fn cached_320(title: &str, duration_ms: u32) -> Option<Vec<u8>> {
-    let path = cached_320_path(title);
+fn cached_320(title: &str, artist: &str, duration_ms: u32) -> Option<Vec<u8>> {
+    let path = cached_320_path(title, artist);
     let bytes = std::fs::read(&path).ok()?;
     // An MP4 starts with an ftyp box; anything else is a partial or an error page.
     if bytes.len() < 64 * 1024 || !bytes.windows(4).take(64).any(|w| w == b"ftyp") {
@@ -1120,7 +1127,7 @@ pub async fn play(
     // A finished download beats every network path, including the resolve:
     // zero search, zero prime budget, zero chance of a 320 fallback. Warmed
     // bytes used to be fetched again from scratch here.
-    if let Some((bytes, depth, rate)) = warm_cached_flac(&title, duration_ms) {
+    if let Some((bytes, depth, rate)) = warm_cached_flac(&title, &artist, duration_ms) {
         if st.player.generation() == play_generation {
             let meta = Meta {
                 track_uri: track_uri.clone(),
@@ -1136,7 +1143,7 @@ pub async fn play(
             };
             if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
                 tracing::info!("playback: served {title} from the download cache");
-                prune_library(&st, &window, Some(stream_cache_path(&title).as_path()));
+                prune_library(&st, &window, Some(stream_cache_path(&title, &artist).as_path()));
                 return (
                     StatusCode::OK,
                     axum::Json(serde_json::json!({
@@ -1166,7 +1173,7 @@ pub async fn play(
     if std::env::var("LOSSLESS_FLAC").map(|v| v != "1").unwrap_or(true) {
         // A cached 320 plays with no network at all. This is the difference the
         // listener feels between a repeat play starting instantly and restarting.
-        if let Some(bytes) = cached_320(&title, duration_ms) {
+        if let Some(bytes) = cached_320(&title, &artist, duration_ms) {
             let meta = Meta {
                 track_uri: track_uri.clone(),
                 title: title.clone(),
@@ -1224,7 +1231,7 @@ pub async fn play(
                         // Keep the finished file: deleting it meant a replay of the
                         // same track downloaded everything again, which the listener
                         // hears as "6 second chala aur wapas 0 se".
-                        let keep = stream_cache_path(&title);
+                        let keep = stream_cache_path(&title, &artist);
                         if std::fs::copy(&dest, &keep).is_ok() {
                             tracing::debug!("cached 320 for {title} at {}", keep.display());
                         }
@@ -1434,7 +1441,7 @@ pub async fn play(
     // Stream into the library, not /tmp: the download keeps running after
     // playback starts, so when the track ends the file is already complete and
     // the next play of it is a local read (~0.1 s) instead of a second fetch.
-    let dest = stream_cache_path(&title);
+    let dest = stream_cache_path(&title, &artist);
     // Two attempts: the lossless host drops long transfers mid-body, and a
     // fresh connection to the same URL normally serves. Without the retry a
     // transient stall cost the listener the lossless tier entirely.
@@ -2123,13 +2130,13 @@ pub async fn prefetch(
         let client = st.client.clone();
         handles.push(tokio::spawn(async move {
             let res = race_resolve(&client, &title, &artist, dur, isrc.as_deref(), mode).await;
-            (title, res)
+            (title, artist, res)
         }));
     }
 
     let mut warmed = 0usize;
     for h in handles {
-        let Ok((title, Some(res))) = h.await else {
+        let Ok((title, artist, Some(res))) = h.await else {
             continue;
         };
         warmed += 1;
@@ -2137,7 +2144,7 @@ pub async fn prefetch(
         // connections: the host throttles each connection (~150 KB/s), so one
         // cannot finish a 30 MB FLAC before the track starts while four give
         // ~315 KB/s. The file is complete on disk by the time /play arrives.
-        let dest = stream_cache_path(&title);
+        let dest = stream_cache_path(&title, &artist);
         let client = st.client.clone();
         let url = res.url.clone();
         tokio::spawn(async move {
@@ -2564,24 +2571,24 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let path = cached_320_path(&title);
+        let path = cached_320_path(&title, "Artist");
         let _ = std::fs::remove_file(&path);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
 
         // Nothing there yet.
-        assert!(cached_320(&title, 0).is_none(), "an absent cache is a miss");
+        assert!(cached_320(&title, "Artist", 0).is_none(), "an absent cache is a miss");
 
         // Too small to be a song.
         std::fs::write(&path, vec![0u8; 1024]).unwrap();
-        assert!(cached_320(&title, 0).is_none(), "a tiny file is a miss");
+        assert!(cached_320(&title, "Artist", 0).is_none(), "a tiny file is a miss");
 
         // Big enough, but not an MP4 at all (an error page, say).
         let mut not_mp4 = vec![0u8; 100 * 1024];
         not_mp4[..4].copy_from_slice(b"<htm");
         std::fs::write(&path, &not_mp4).unwrap();
-        assert!(cached_320(&title, 0).is_none(), "a non-MP4 body is a miss");
+        assert!(cached_320(&title, "Artist", 0).is_none(), "a non-MP4 body is a miss");
 
         // A real MP4 header, but for a different recording (duration mismatch).
         let mut mp4 = Vec::new();
@@ -2599,12 +2606,12 @@ mod tests {
         mp4.resize(100 * 1024, 0);
         std::fs::write(&path, &mp4).unwrap();
         assert!(
-            cached_320(&title, 60_000).is_none(),
+            cached_320(&title, "Artist", 60_000).is_none(),
             "a 200 s file must not be served for a 60 s track"
         );
 
         // The same file IS served for the track it really is.
-        let hit = cached_320(&title, 200_000);
+        let hit = cached_320(&title, "Artist", 200_000);
         assert_eq!(hit.map(|b| b.len()), Some(100 * 1024), "the matching track is served");
         let _ = std::fs::remove_file(&path);
     }
@@ -2666,20 +2673,28 @@ mod tests {
     #[test]
     fn cache_stem_is_safe_and_bounded() {
         // Nothing can escape the cache directory.
-        let evil = cache_stem("../../etc/passwd");
+        let evil = cache_stem("../../etc/passwd", "");
         assert!(!evil.contains('/') && !evil.contains(".."), "got {evil:?}");
         // Long titles are cut to something the file system accepts.
-        let long = cache_stem(&"A".repeat(400));
+        let long = cache_stem(&"A".repeat(400), "");
         assert!(long.len() <= 120, "got {} chars", long.len());
         // File-name safe: no path separator can appear, hash suffix included.
         assert!(!long.contains('/') && !long.contains('\\'), "got {long:?}");
-        // A normal title survives, trimmed.
-        assert_eq!(cache_stem("  Kesariya  "), "Kesariya");
+        // A normal title survives, trimmed, with the artist appended.
+        assert_eq!(cache_stem("  Kesariya  ", "Arijit Singh"), "Kesariya   _ Arijit Singh");
+        // Without an artist it is just the title.
+        assert_eq!(cache_stem("  Kesariya  ", ""), "Kesariya");
         // Two different long titles must never share a cache file.
         assert_ne!(
-            cache_stem(&format!("{}X", "A".repeat(399))),
-            cache_stem(&format!("{}Y", "A".repeat(399))),
+            cache_stem(&format!("{}X", "A".repeat(399)), ""),
+            cache_stem(&format!("{}Y", "A".repeat(399)), ""),
             "a truncation collision would serve one track's bytes for another"
+        );
+        // Same title, different artist: two recordings, two cache files.
+        assert_ne!(
+            cache_stem("Intro", "Artist A"),
+            cache_stem("Intro", "Artist B"),
+            "the artist must be part of the identity"
         );
     }
 
