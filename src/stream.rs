@@ -914,6 +914,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The `.part` file is what a reader can open while a spool runs: the final
+    /// name only appears when the writer renames it at the end. Streaming used
+    /// to open the final name, which does not exist yet - so the 320 start
+    /// failed with "not readable".
+    #[test]
+    fn the_part_path_exists_while_the_final_one_does_not() {
+        let dir = std::env::temp_dir().join(format!("lossless-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("done.m4a");
+        let (growing, shared, part) = spool_inner(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1/never".to_string(),
+            1 << 20,
+            dest.clone(),
+            None,
+            false,
+        );
+        // The writer has opened the partial under its unique name.
+        assert!(part.exists(), "the partial must exist while spooling: {part:?}");
+        assert!(!dest.exists(), "the final name appears only at the end");
+        // And that partial is what a streaming reader opens.
+        assert!(Growing::open(&part, shared).is_some());
+        drop(growing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Opening a spool that is still being written must give a reader that
     /// blocks per read instead of failing: this is what lets a 320 track start
     /// playing while the rest of it downloads.

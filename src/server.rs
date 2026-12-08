@@ -1500,10 +1500,10 @@ pub async fn play(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            let (src, prog, _part) =
+            let (src, prog, part) =
                 crate::stream::spool_media_cancel(client, fb.url.clone(), 256 << 20, dest.clone(), Some(fb_cancel));
             // Keep `src` alive in the channel: dropping it stops the spool.
-            let _ = fallback_tx.send((fb, src, prog, dest));
+            let _ = fallback_tx.send((fb, src, prog, dest, part));
         });
     }
 
@@ -1554,7 +1554,7 @@ pub async fn play(
             Ok(()) => {
                 // Lossless won: kill the 320 download and its spool.
                 fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Ok((_fb, _src, _prog, fb_dest)) =
+                if let Ok((_fb, _src, _prog, fb_dest, _fb_part)) =
                     fallback_rx.recv_timeout(Duration::from_millis(50))
                 {
                     let _ = std::fs::remove_file(&fb_dest);
@@ -1714,7 +1714,7 @@ pub async fn play(
         // hand-off, not a fresh request - and 320 is what the built-in
         // speakers can actually reproduce anyway.
         let fb_bundle = fallback_rx.recv_timeout(Duration::from_secs(25)).ok();
-        if let Some((fb, _fb_src, fb_prog, fb_dest)) = fb_bundle {
+        if let Some((fb, _fb_src, fb_prog, fb_dest, fb_part)) = fb_bundle {
             // P1-5: the extension aborts /play at 35 s; if the daemon is still
             // inside this wait, the client has already unmuted Spotify. Do not
             // start audio for a request nobody is waiting for.
@@ -1770,7 +1770,9 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let stream = crate::stream::Growing::open(&fb_dest, fb_prog.clone());
+                        // The reader must open the file that EXISTS: the writer fills
+                        // `.part` and only renames it to the final name when it is done.
+                        let stream = crate::stream::Growing::open(&fb_part, fb_prog.clone());
                         let outcome = match stream {
                             Some(growing) => classify_fallback_play(st.player.play_source_with_gen(
                                 Box::new(growing),
@@ -1847,7 +1849,7 @@ pub async fn play(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            let (_r, prog2, _p2) =
+            let (_r, prog2, p2_part) =
                 crate::stream::spool_media(st.client.clone(), fb.url.clone(), 256 << 20, dest2.clone());
             // P1-6: Condvar wait off the tokio worker.
             let p2_primed = {
@@ -1875,7 +1877,7 @@ pub async fn play(
                             bit_depth: 0,
                             sample_rate: 44_100,
                         };
-                        let outcome = match crate::stream::Growing::open(&dest2, prog2.clone()) {
+                        let outcome = match crate::stream::Growing::open(&p2_part, prog2.clone()) {
                             Some(growing) => classify_fallback_play(st.player.play_source_with_gen(
                                 Box::new(growing),
                                 fb_meta,
@@ -1975,7 +1977,7 @@ pub async fn play(
     // already spooled into /tmp. Without this every lossless play leaked a
     // full ~5-10 MB AAC (the sweeper only covers StreamCache/incomplete).
     fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Ok((_fb, _src, _prog, fb_dest)) =
+    if let Ok((_fb, _src, _prog, fb_dest, _fb_part)) =
         fallback_rx.recv_timeout(Duration::from_millis(50))
     {
         let _ = std::fs::remove_file(&fb_dest);
