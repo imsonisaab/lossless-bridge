@@ -2315,7 +2315,13 @@ mod tests {
     /// rejection reason is pinned here.
     #[test]
     fn cached_320_rejects_what_it_cannot_verify() {
-        let title = format!("lb-test-{}", std::process::id());
+        // Unique per run AND per thread: tests run in parallel and share the
+        // cache directory, so a pid-only name collides with itself.
+        let title = format!(
+            "lb-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
         let path = cached_320_path(&title);
         let _ = std::fs::remove_file(&path);
         if let Some(dir) = path.parent() {
