@@ -571,6 +571,11 @@ fn walkdir_paths(dir: &Path, depth: usize) -> Vec<PathBuf> {
     out
 }
 
+/// Files smaller than this are not indexed: a truncated download or an error
+/// page saved with a .flac name is never a playable track, and indexing one
+/// would make the bridge try to play garbage.
+const MIN_INDEXED_BYTES: u64 = 1_000_000;
+
 fn walk(dir: &Path, out: &mut HashMap<PathBuf, LocalTrack>, depth: usize) {
     if depth > 6 {
         return;
@@ -602,7 +607,7 @@ fn walk(dir: &Path, out: &mut HashMap<PathBuf, LocalTrack>, depth: usize) {
             continue;
         }
         let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-        if size < 1_000_000 {
+        if size < MIN_INDEXED_BYTES {
             continue;
         }
         // Key by the file path itself: a normalised "title parent" string
@@ -1045,6 +1050,24 @@ mod tests {
         assert_eq!(removed, 1, "only the old file is droppable");
         assert!(just_played.exists(), "a file touched 10 s ago must survive");
         assert!(!dir.join("Old Track.flac").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The size floor: a tiny file with a lossless name is a truncated download
+    /// or an error page, never a track, so it must not enter the index.
+    #[test]
+    fn walk_skips_files_below_the_size_floor() {
+        let dir = tmp_dir("walk_size");
+        // A real one (>= 1 MB) and a fake one just under the floor.
+        write_flac(&dir, "real.flac", 3600);
+        std::fs::write(dir.join("tiny.flac"), vec![0u8; (MIN_INDEXED_BYTES - 1) as usize]).unwrap();
+        // Wrong extension, right size: also skipped.
+        std::fs::write(dir.join("notes.txt"), vec![0u8; 2_000_000]).unwrap();
+
+        let mut out = HashMap::new();
+        walk(&dir, &mut out, 0);
+        assert_eq!(out.len(), 1, "got {:?}", out.keys().collect::<Vec<_>>());
+        assert!(out.keys().any(|k| k.ends_with("real.flac")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
