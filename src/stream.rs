@@ -1492,6 +1492,65 @@ mod ranged {
         (format!("http://{addr}/track.flac"), handle)
     }
 
+    /// A host whose HEAD promises more bytes than its range bodies deliver:
+    /// the file is pre-allocated to the promised size, so without the written
+    /// count check the tail would be zeros - silence, not an error.
+    #[test]
+    fn a_body_shorter_than_its_head_is_an_error() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let real = 512 * 1024usize;
+        let claimed = 4 << 20;
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(64).flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let req = String::from_utf8_lossy(&buf).to_string();
+                if req.starts_with("HEAD") {
+                    // Claim a big body...
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {claimed}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    );
+                } else {
+                    // ...but deliver only a slice of it, honestly labelled.
+                    let (start, end) = req
+                        .to_ascii_lowercase()
+                        .split("range: bytes=")
+                        .nth(1)
+                        .and_then(|r| r.split_once('-'))
+                        .map(|(a, b)| (
+                            a.trim().parse::<usize>().unwrap_or(0),
+                            b.trim().split('\r').next().unwrap_or("").parse::<usize>().unwrap_or(0),
+                        ))
+                        .unwrap_or((0, 0));
+                    let end = end.min(real.saturating_sub(1));
+                    let len = end.saturating_sub(start) + 1;
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{claimed}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    );
+                    let _ = stream.write_all(&vec![5u8; len]);
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("lb-shorthead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("y.flac");
+        let r = download_ranged(
+            reqwest::Client::new(),
+            format!("http://{addr}/y.flac"),
+            dest.clone(),
+            None,
+            64 << 20,
+        );
+        assert!(r.is_err(), "a body shorter than HEAD must fail, got {r:?}");
+        assert!(!dest.exists(), "the zero-filled file must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(handle);
+    }
+
     /// A host that advertises ranges but answers 200 (the whole body) must be
     /// refused: worker 0 would write every byte, the others would overwrite
     /// parts of it, and the file would look complete while being scrambled.
