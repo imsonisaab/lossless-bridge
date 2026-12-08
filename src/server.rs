@@ -2027,90 +2027,104 @@ pub async fn prefetch(
     State(st): State<Arc<AppState>>,
     body: axum::Json<PrefetchBody>,
 ) -> impl IntoResponse {
-    let mut warmed = 0usize;
-    for t in body.tracks.iter().take(4) {
-        let title = t
-            .get("title")
-            .and_then(|v| v.as_str())
-            .or_else(|| t.get("name").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-        let artist = t
-            .get("artist")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| {
-                t.get("artists")
-                    .and_then(|a| a.as_array())
-                    .map(|arr| {
+    // Read the output mode once: it cannot change while this request runs.
+    let mode = st.output.read().await.mode;
+
+    // Resolve the up-to-four upcoming tracks CONCURRENTLY. The search is the
+    // slow part (up to 9 s each), so one after another could occupy /prefetch
+    // for 36 s while the next track was already waiting.
+    let wanted: Vec<(String, String, u32, Option<String>)> = body
+        .tracks
+        .iter()
+        .take(4)
+        .filter_map(|t| {
+            let title = t
+                .get("title")
+                .and_then(|v| v.as_str())
+                .or_else(|| t.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            if title.is_empty() {
+                return None;
+            }
+            let artist = t
+                .get("artist")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    t.get("artists").and_then(|a| a.as_array()).map(|arr| {
                         arr.iter()
                             .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
                             .collect::<Vec<_>>()
                             .join(", ")
                     })
-            })
-            .unwrap_or_default();
-        let dur = t
-            .get("duration_ms")
-            .and_then(|d| d.as_u64())
-            .or_else(|| t.get("duration").and_then(|d| d.as_u64()))
-            .unwrap_or(0) as u32;
-        if title.is_empty() {
+                })
+                .unwrap_or_default();
+            let dur = t
+                .get("duration_ms")
+                .and_then(|d| d.as_u64())
+                .or_else(|| t.get("duration").and_then(|d| d.as_u64()))
+                .unwrap_or(0) as u32;
+            let isrc = t.get("isrc").and_then(|i| i.as_str()).map(String::from);
+            Some((title, artist, dur, isrc))
+        })
+        .collect();
+
+    // Keep the input order in the output: the first track is the one that
+    // matters most, and a join keeps it deterministic.
+    let mut handles = Vec::with_capacity(wanted.len());
+    for (title, artist, dur, isrc) in wanted {
+        let client = st.client.clone();
+        handles.push(tokio::spawn(async move {
+            let res = race_resolve(&client, &title, &artist, dur, isrc.as_deref(), mode).await;
+            (title, res)
+        }));
+    }
+
+    let mut warmed = 0usize;
+    for h in handles {
+        let Ok((title, Some(res))) = h.await else {
             continue;
-        }
-        let mode = st.output.read().await.mode;
-        let isrc = t.get("isrc").and_then(|i| i.as_str());
-        if let Some(res) = race_resolve(&st.client, &title, &artist, dur, isrc, mode).await {
-            warmed += 1;
-            // Warm the BYTES, not just the search result, and do it with FOUR
-            // parallel range connections: the host throttles each connection
-            // (~150 KB/s), so one connection cannot finish a 30 MB FLAC before
-            // the track starts, while four give ~315 KB/s. The file is
-            // complete on disk by the time /play arrives, so playback starts
-            // from a local read instead of a cold network prime.
-            let dest = stream_cache_path(&title);
-            let client = st.client.clone();
-            let url = res.url.clone();
-            tokio::spawn(async move {
-                // The download is blocking and can run for minutes: keep it
-                // off the tokio workers (a blocked worker also stalls /status).
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let ranged = {
-                    let client = client.clone();
-                    let url = url.clone();
-                    let dest = dest.clone();
-                    tokio::task::spawn_blocking(move || {
-                        download_ranged_atomic(client, url, dest, cancel, 256 << 20)
-                    })
-                    .await
-                };
-                match ranged {
-                    Ok(Ok(n)) => tracing::info!(
-                        "prefetch: {} is on disk ({} bytes, ranged)",
-                        dest.display(),
-                        n
-                    ),
-                    Ok(Err(e)) => {
-                        // No range support (or a host error): fall back to the
-                        // single-connection prime so prefetch is never worse.
-                        tracing::info!("prefetch: ranged failed ({e}), priming");
-                        if let Some((_src, prog, _part)) =
-                            prime_flac(client, url, dest).await
-                        {
-                            drop(prog);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::info!("prefetch: ranged task failed ({e}), priming");
-                        if let Some((_src, prog, _part)) =
-                            prime_flac(client, url, dest).await
-                        {
-                            drop(prog);
-                        }
+        };
+        warmed += 1;
+        // Warm the BYTES, not just the search result, with FOUR parallel range
+        // connections: the host throttles each connection (~150 KB/s), so one
+        // cannot finish a 30 MB FLAC before the track starts while four give
+        // ~315 KB/s. The file is complete on disk by the time /play arrives.
+        let dest = stream_cache_path(&title);
+        let client = st.client.clone();
+        let url = res.url.clone();
+        tokio::spawn(async move {
+            // The download is blocking and can run for minutes: keep it off
+            // the tokio workers (a blocked worker also stalls /status).
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ranged = {
+                let client = client.clone();
+                let url = url.clone();
+                let dest = dest.clone();
+                tokio::task::spawn_blocking(move || {
+                    download_ranged_atomic(client, url, dest, cancel, 256 << 20)
+                })
+                .await
+            };
+            match ranged {
+                Ok(Ok(n)) => tracing::info!("prefetch: {} is on disk ({} bytes, ranged)", dest.display(), n),
+                Ok(Err(e)) => {
+                    // No range support (or a host error): fall back to the
+                    // single-connection prime so prefetch is never worse.
+                    tracing::info!("prefetch: ranged failed ({e}), priming");
+                    if let Some((_src, prog, _part)) = prime_flac(client, url, dest).await {
+                        drop(prog);
                     }
                 }
-            });
-        }
+                Err(e) => {
+                    tracing::info!("prefetch: ranged task failed ({e}), priming");
+                    if let Some((_src, prog, _part)) = prime_flac(client, url, dest).await {
+                        drop(prog);
+                    }
+                }
+            }
+        });
     }
     (
         StatusCode::OK,
