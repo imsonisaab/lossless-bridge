@@ -580,7 +580,12 @@ fn walk(dir: &Path, out: &mut HashMap<PathBuf, LocalTrack>, depth: usize) {
     };
     for e in entries.flatten() {
         let p = e.path();
+        // is_dir() follows symlinks, so a link pointing at an ancestor would
+        // recurse until the depth cap on every scan. A file symlink is fine.
         if p.is_dir() {
+            if p.is_symlink() {
+                continue;
+            }
             walk(&p, out, depth + 1);
             continue;
         }
@@ -1040,6 +1045,24 @@ mod tests {
         assert_eq!(removed, 1, "only the old file is droppable");
         assert!(just_played.exists(), "a file touched 10 s ago must survive");
         assert!(!dir.join("Old Track.flac").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A circular symlink must not be followed: `is_dir()` resolves it, so
+    /// without the guard every scan recurses to the depth cap.
+    #[test]
+    fn walk_does_not_follow_a_symlinked_directory() {
+        let dir = tmp_dir("walk_loop");
+        let real = dir.join("a");
+        std::fs::create_dir_all(&real).unwrap();
+        write_flac(&real, "song.flac", 3600);
+        // a -> back -> a -> ...
+        std::os::unix::fs::symlink(&dir, real.join("back")).unwrap();
+
+        let mut out = HashMap::new();
+        walk(&dir, &mut out, 0);
+        // Exactly the one real file: the link was skipped, not walked into.
+        assert_eq!(out.len(), 1, "got {:?}", out.keys().collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
