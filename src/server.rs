@@ -1751,6 +1751,10 @@ pub async fn play(
                         match outcome {
                             FallbackPlay::Started => {
                                 tracing::info!("playback: falling back to {} for {title}", fb.quality_label());
+                                // The spool is the replay cache now, so the rolling
+                                // window has to run here too - otherwise every 320
+                                // file ever played stays on disk.
+                                prune_library(&st, &window, Some(fb_dest.as_path()));
                                 return (
                                     StatusCode::OK,
                                     axum::Json(serde_json::json!({
