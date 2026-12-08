@@ -1241,6 +1241,20 @@ pub async fn play(
             if crate::stream::Growing::wait_complete(&prog, Duration::from_secs(25)) {
                 if let Ok(bytes) = std::fs::read(&dest) {
                     if !bytes.is_empty() {
+                        // An error page is not a song: caching one would make the
+                        // next play a "hit" that never decodes.
+                        if !looks_like_audio(&bytes) {
+                            tracing::warn!("playback: 320 body for {title} is not audio ({} bytes)", bytes.len());
+                            let _ = std::fs::remove_file(&dest);
+                            return (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "status": "error",
+                                    "error": "320 body was not audio",
+                                    "play_seq": seq,
+                                })),
+                            );
+                        }
                         // Keep the finished file: deleting it meant a replay of the
                         // same track downloaded everything again, which the listener
                         // hears as "6 second chala aur wapas 0 se".
