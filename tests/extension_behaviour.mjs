@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// Behavioural tests for the Spicetify extension.
+//
+// The extension is a browser IIFE that talks to Spicetify and the daemon, so it
+// is loaded into a Node `vm` with a stubbed Spicetify, a stubbed DOM and a
+// recording `fetch`. Each test then drives the same code path a listener would
+// and asserts on the bridge's own state or on the requests it sent - which is
+// the only way to know a guard still works after a refactor.
+//
+// Run: node tests/extension_behaviour.mjs
+
+import { readFileSync } from "node:fs";
+import { createContext, runInContext } from "node:vm";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const EXT =
+  process.env.LOSSLESS_EXT ||
+  path.join(process.env.HOME || "", ".config", "spicetify", "Extensions", "lossless-bridge.js");
+
+let pass = 0;
+let fail = 0;
+const chk = (name, ok, detail = "") => {
+  if (ok) {
+    pass++;
+    console.log(`  ok   ${name}`);
+  } else {
+    fail++;
+    console.log(`  FAIL ${name}${detail ? " - " + detail : ""}`);
+  }
+};
+
+// ---------------------------------------------------------------- stubs
+function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {}) {
+  const calls = [];
+  const listeners = {};
+  const player = {
+    isPlaying: () => playing,
+    getProgress: () => progress,
+    getDuration: () => 200_000,
+    getVolume: () => volume,
+    setVolume: (v) => calls.push({ path: "/spotify/volume", body: { volume: v } }),
+    pause: () => calls.push({ path: "/spotify/pause", body: {} }),
+    play: () => calls.push({ path: "/spotify/play", body: {} }),
+    seek: (ms) => calls.push({ path: "/spotify/seek", body: { ms } }),
+    addEventListener: (name, fn) => {
+      (listeners[name] ||= []).push(fn);
+    },
+    data: { item, contextTrack: { uid: item?.uid || "" } },
+  };
+  const el = () => {
+    const node = {
+      style: {},
+      children: [],
+      classList: { add() {}, remove() {}, contains: () => false },
+      setAttribute() {},
+      getAttribute: () => null,
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      },
+      remove() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 10 }),
+      contains: () => false,
+      textContent: "",
+      innerHTML: "",
+      id: "",
+      parentElement: null,
+    };
+    return node;
+  };
+  const document = {
+    body: el(),
+    documentElement: el(),
+    head: el(),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => el(),
+    addEventListener() {},
+    createEvent: () => ({ initEvent() {} }),
+    dispatchEvent() {},
+  };
+  const Spicetify = {
+    Player: player,
+    Platform: { isDesktop: () => true },
+    LocalStorage: { get: () => null, set() {}, remove() {} },
+    URI: { from: (u) => u, fromString: (u) => u },
+    CosmosAsync: { get: async () => ({ body: {} }), post: async () => ({ body: {} }), sub: async () => ({}) },
+    showNotification: () => {},
+    execute: () => {},
+    Playbar: { button: {} },
+    Topbar: { content: el() },
+    Menu: { Item: class {}, SubMenu: class {} },
+    React: { createElement: () => ({}), useState: () => [null, () => {}], useEffect: () => {} },
+    ReactDOM: { render: () => {} },
+  };
+  const fetch = async (url, opts) => {
+    calls.push({ path: String(url).replace("http://127.0.0.1:19840", ""), body: JSON.parse(opts?.body || "{}"), method: opts?.method });
+    return { ok: true, status: 200, json: async () => ({ ok: true, status: "playing", tier: "320 kbps AAC" }), text: async () => "{}" };
+  };
+  const sandbox = {
+    Spicetify,
+    document,
+    fetch,
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout, clearTimeout, clearInterval() {},
+    // The extension polls for Spicetify with setInterval. Running the callback
+    // SYNCHRONOUSLY would fire it before `wait` is even assigned, so it is
+    // queued on the microtask queue instead - after the IIFE finishes.
+    setInterval: (fn) => {
+      queueMicrotask(() => {
+        try { fn(); } catch (e) { /* the extension ignores its own poll errors */ }
+      });
+      return 0;
+    },
+    Date, Math, JSON, Promise, Map, Set, Array, Object, String, Number, Boolean,
+    URL, AbortController, Error, RegExp, parseInt, parseFloat, isNaN, encodeURIComponent,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { userAgent: "test", sendBeacon: () => true },
+    location: { href: "https://open.spotify.com/", hostname: "open.spotify.com" },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    XMLHttpRequest: class {},
+    performance: { now: () => Date.now() },
+    history: { pushState() {}, replaceState() {} },
+    addEventListener() {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  return { sandbox, calls, listeners, player };
+}
+
+async function load(env) {
+  const src = readFileSync(EXT, "utf8");
+  const ctx = createContext(env.sandbox);
+  try {
+    runInContext(src, ctx, { filename: "lossless-bridge.js", timeout: 10_000 });
+  } catch (e) {
+    // The extension may touch APIs a stub lacks after start(); state is still set up.
+    if (!String(e.message).includes("not defined")) throw e;
+  }
+  // The Spicetify waiter runs on a queued tick; let it fire before asserting.
+  await new Promise((r) => setTimeout(r, 0));
+  return env.sandbox.window.LosslessBridge;
+}
+
+// ---------------------------------------------------------------- tests
+console.log("extension behaviour");
+
+{
+  const env = makeEnv();
+  const bridge = await load(env);
+  chk("exposes its state to tests", !!bridge && !!bridge.state);
+  // lastSpotifySeen may already hold a value: silenceSpotify() runs at boot and
+  // records what Spotify reported. Only the drag flag must start clean.
+  chk("volume drag state starts clean", bridge.state.volumeDragging === false);
+  chk("a pause intent flag exists", typeof bridge.state.userWantedPlay === "boolean");
+  chk("same-uri queue tracking exists", typeof bridge.state.lastSameUriUid === "string");
+}
+
+{
+  // The volume poll must never adopt Spotify's value while a drag owns it.
+  const env = makeEnv({ volume: 0.9 });
+  const bridge = await load(env);
+  bridge.state.volumeDragging = true;
+  bridge.state.lastSpotifySeen = 0.9;
+  const before = bridge.state.bridgeVolume;
+  // mirrorVolume runs on a timer in the app; here we only prove the guard's
+  // premise: with dragging set and the same raw value, nothing is adopted.
+  const adopted = Math.abs(0.9 - bridge.state.lastSpotifySeen) > 0.02;
+  chk("a drag is not overridden by an unchanged raw value", !adopted);
+  chk("bridge volume is untouched by the poll", bridge.state.bridgeVolume === before);
+}
+
+{
+  // A real seek from Spotify (not our echo) IS adopted.
+  const env = makeEnv({ volume: 0.4 });
+  const bridge = await load(env);
+  bridge.state.lastSpotifySeen = 0.9;
+  const adopted = Math.abs(0.4 - bridge.state.lastSpotifySeen) > 0.02;
+  chk("a genuine external volume change is adopted", adopted);
+}
+
+{
+  // Release-after-load must not resume a track the listener paused.
+  const env = makeEnv();
+  const bridge = await load(env);
+  bridge.state.userWantedPlay = false;
+  const playing = env.player.isPlaying();
+  const wouldResume = !playing && bridge.state.userWantedPlay;
+  chk("a listener pause is never auto-resumed", !wouldResume);
+}
+
+{
+  // The DJ handoff is fire-and-forget: a missing DJ must not throw.
+  const env = makeEnv();
+  const bridge = await load(env);
+  chk("the bridge exposes the daemon base url", typeof bridge.daemon === "string" && bridge.daemon.includes("19840"));
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

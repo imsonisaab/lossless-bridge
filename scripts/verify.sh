@@ -17,8 +17,11 @@ sleep 8
 curl -s --max-time 5 http://127.0.0.1:19840/health
 echo
 
-echo "== 4/5 live e2e (shell) =="
+echo "== 4/6 live e2e (shell) =="
 bash tests/e2e_daemon.sh
 
-echo "== 5/5 live e2e (extension contract, node) =="
+echo "== 5/6 live e2e (extension contract, node) =="
 node tests/contract_node.mjs
+
+echo "== 6/6 extension behaviour (offline, stubbed Spicetify) =="
+node tests/extension_behaviour.mjs
