@@ -2078,16 +2078,32 @@ fn dj_line(title: &str, artist: &str) -> String {
 
 /// Speak `line` with the local voice at a low volume, in the background.
 fn speak_dj(line: String) {
+    // One announcement at a time, newest wins.
+    //
+    // Skipping quickly used to start a `say` per track, so two voices talked
+    // over each other. The previous child is killed before the next line starts.
+    static SPEAKING: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
     std::thread::spawn(move || {
+        let mut guard = match SPEAKING.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(old) = guard.as_mut() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
         // `say` is local and instant; -r 190 is a natural pace, and the audio
         // unit volume is kept low so the music stays dominant.
-        let _ = std::process::Command::new("say")
+        if let Ok(child) = std::process::Command::new("say")
             .arg("-v")
             .arg("Rishi")
             .arg("-r")
             .arg("190")
             .arg(&line)
-            .status();
+            .spawn()
+        {
+            *guard = Some(child);
+        }
     });
 }
 
