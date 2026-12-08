@@ -101,6 +101,9 @@ GET  /probe                  POST {url} -> decode report, never opens the device
 GET  /stream/{url}           range-capable proxy
 GET  /dead_ad_slot
 POST /ad_bypass  /control  /prefetch  /siri  /spotify_closing
+GET  /dj/status              {enabled, voice, current_vibe}
+POST /dj/toggle             {enabled?: bool} -> the new state
+POST /dj/intro              {title, artist} -> {spoken, line}  (local `say`, no cloud)
 ```
 
 `LOSSLESS_PORT` overrides the port. `LOSSLESS_FORCE_MODE=bt|spk` pins the
@@ -108,9 +111,14 @@ output mode so both branches can be verified with no headset attached.
 
 ## Tests
 
-`cargo test --release` → **65/65** (unit + HTTP contract). Includes a real-body
+`cargo test --release` → **130/130** (unit + HTTP contract). Includes a real-body
 decode gate (`tests/decode_320.rs`) that runs when `LOSSLESS_SMOKE_FILE` points
-at a downloaded 320 body.
+at a downloaded 320 body, and `tests/extension_behaviour.mjs` (26 checks), which
+loads the Spicetify extension into a stubbed browser and asserts its guards.
+
+`bash scripts/verify.sh` runs the whole gate (build, unit, deploy, live e2e,
+extension contract, extension behaviour). `LOSSLESS_SKIP_E2E=1` skips the step
+that really plays a track.
 
 ## Measured hit rate after the 2026-12-06 fixes
 
