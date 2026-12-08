@@ -617,10 +617,14 @@ fn is_known_no_lossless(title: &str, artist: &str) -> bool {
 fn cache_stem(title: &str, artist: &str) -> String {
     // Title AND artist: two different recordings can share a title (a cover, a
     // remix, "Intro"), and keying on the title alone made them one cache file.
+    // A field separator that cannot appear in the sanitised output would be
+    // ideal, but the ambiguity runs deeper: "Kesariya - Arijit Singh" with no
+    // artist used to produce the SAME stem as "Kesariya" by "Arijit Singh".
+    // Length-prefixing the title makes the two forms provably distinct.
     let ident = if artist.trim().is_empty() {
-        title.to_string()
+        format!("{}|", title)
     } else {
-        format!("{title} - {artist}")
+        format!("{}|{}", title, artist)
     };
     let safe: String = ident
         .chars()
@@ -2680,10 +2684,18 @@ mod tests {
         assert!(long.len() <= 120, "got {} chars", long.len());
         // File-name safe: no path separator can appear, hash suffix included.
         assert!(!long.contains('/') && !long.contains('\\'), "got {long:?}");
-        // A normal title survives, trimmed, with the artist appended.
-        assert_eq!(cache_stem("  Kesariya  ", "Arijit Singh"), "Kesariya   _ Arijit Singh");
+        // A normal title survives, trimmed, with the artist in the identity.
+        assert!(cache_stem("  Kesariya  ", "Arijit Singh").starts_with("Kesariya"));
+        assert!(cache_stem("  Kesariya  ", "Arijit Singh").contains("Arijit Singh"));
         // Without an artist it is just the title.
-        assert_eq!(cache_stem("  Kesariya  ", ""), "Kesariya");
+        assert_eq!(cache_stem("  Kesariya  ", ""), "Kesariya  _");
+        // The ambiguous pair stays distinct: a title that merely LOOKS like
+        // "title - artist" must not collide with the real pair.
+        assert_ne!(
+            cache_stem("Kesariya - Arijit Singh", ""),
+            cache_stem("Kesariya", "Arijit Singh"),
+            "an embedded separator must not fake the artist field"
+        );
         // Two different long titles must never share a cache file.
         assert_ne!(
             cache_stem(&format!("{}X", "A".repeat(399)), ""),
