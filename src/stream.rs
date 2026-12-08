@@ -877,6 +877,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Opening a spool that is still being written must give a reader that
+    /// blocks per read instead of failing: this is what lets a 320 track start
+    /// playing while the rest of it downloads.
+    #[test]
+    fn open_streams_a_growing_spool() {
+        let dir = std::env::temp_dir().join(format!("lossless-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grow.m4a");
+        std::fs::write(&path, b"ftypM4A ").unwrap();
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress { written: 8, ..Default::default() }), Condvar::new()));
+        let mut reader = Growing::open(&path, Arc::clone(&shared)).expect("a written spool must open");
+
+        // The first read returns what exists...
+        let mut buf = [0u8; 16];
+        let n = std::io::Read::read(&mut reader, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ftypM4A ");
+
+        // ...and a read past the written end waits for the writer, then gets it.
+        let handle = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+                f.write_all(b"LATER").unwrap();
+                let (lock, cv) = &*shared;
+                let mut p = lock.lock().unwrap();
+                p.written = 13;
+                cv.notify_all();
+            })
+        };
+        let n = std::io::Read::read(&mut reader, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"LATER", "a read must block until the bytes land");
+        handle.join().unwrap();
+
+        // A spool that does not exist is None, never a panic.
+        assert!(Growing::open(&dir.join("missing.m4a"), shared).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An MP4 index lives at the end of the file, so a decoder handed a
     /// *growing* body reads a truncated mdat and goes silent. `wait_complete`
     /// must gate on the writer finishing, never on byte count alone.
