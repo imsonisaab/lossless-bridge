@@ -344,7 +344,11 @@ async fn race_resolve(
 }
 
 /// How long the catalogue search may take before playback gives up on lossless.
-const RESOLVE_BUDGET: Duration = Duration::from_millis(9000);
+///
+/// Deliberately a little ABOVE `monochrome::SEARCH_TIMEOUT` (9 s): the inner
+/// request timeout should fire first so the failure is a clean "no answer"
+/// instead of the outer deadline cancelling a request mid-flight.
+const RESOLVE_BUDGET: Duration = Duration::from_millis(9500);
 
 /// Run `search` with a deadline.
 ///
