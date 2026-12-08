@@ -14,6 +14,10 @@ use serde_json::json;
 
 /// A track is re-searched only after this long, so a single transient search
 /// failure cannot blacklist it for the whole session.
+/// How many Soulseek searches may run at once. Each one is a network round
+/// trip to slskd; a skip through a queue must not turn into dozens of them.
+const MAX_PARALLEL_SEARCHES: usize = 2;
+
 const SEEN_TTL: Duration = Duration::from_secs(600);
 /// Never queue a file bigger than this. A peer advertising 50 GB is a lie or a
 /// mistake; downloading it would fill the disk on a single track.
@@ -28,6 +32,9 @@ pub struct Harvester {
     base: String,
     key: String,
     client: reqwest::Client,
+    /// Bounds concurrent searches: a skip through many tracks would otherwise
+    /// spawn one network search per track with nothing limiting them.
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Harvester {
@@ -56,6 +63,7 @@ impl Harvester {
                 .unwrap_or_else(|_| "http://127.0.0.1:5030/api/v0".to_string()),
             key,
             client: reqwest::Client::new(),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_SEARCHES)),
         })
     }
 
@@ -83,7 +91,13 @@ impl Harvester {
 
         tracing::info!("harvest: searching for {title}");
         let me = Arc::clone(self);
+        let slots = Arc::clone(&self.slots);
         tokio::spawn(async move {
+            // Wait for a slot instead of starting a search nobody has room for.
+            let _permit = match slots.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
             match me.find(&title, &artist).await {
                 Ok(n) if n > 0 => tracing::info!("harvest: queued {n} file(s) for {title}"),
                 Ok(_) => tracing::info!("harvest: nothing lossless for {title}"),
