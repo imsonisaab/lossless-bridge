@@ -1043,6 +1043,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Eviction enforces the disk cap, and it may only ever delete files under
+    /// the bridge's own cache root - never a file from a folder the listener
+    /// pointed us at.
+    #[test]
+    fn evict_to_respects_the_cap_and_only_deletes_its_own_files() {
+        let cache = tmp_dir("evict_cache");
+        for n in ["a.flac", "b.flac", "c.flac"] {
+            write_flac(&cache, n, 3600);
+        }
+        // A user's own folder, indexed but not ours to delete.
+        let mine = tmp_dir("evict_mine");
+        write_flac(&mine, "precious.flac", 3600);
+
+        let lib = Library::with_delete_root(vec![cache.clone(), mine.clone()], Some(cache.clone()));
+        lib.refresh_now();
+        let total_before = lib.total_bytes();
+
+        // A cap below the total forces eviction.
+        let cap = total_before / 2;
+        let (removed, left) = lib.evict_to(cap);
+        assert!(removed > 0, "a cap below the total must evict something");
+        assert!(left <= cap, "the cap must be honoured: {left} <= {cap}");
+        assert!(
+            mine.join("precious.flac").exists(),
+            "a file outside the bridge's cache must never be evicted"
+        );
+
+        // Under the cap nothing is touched.
+        let (removed_again, _) = lib.evict_to(u64::MAX);
+        assert_eq!(removed_again, 0, "nothing to evict under the cap");
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&mine);
+    }
+
     #[test]
     fn lookup_prefers_exact_title_over_substring_deterministically() {
         let dir = tmp_dir("exact");
