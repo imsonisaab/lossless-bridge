@@ -2310,6 +2310,57 @@ mod tests {
         router(AppState::new())
     }
 
+    /// A cached 320 may only be served when it is really the same recording.
+    /// Serving the wrong one would be silent-but-wrong playback, so each
+    /// rejection reason is pinned here.
+    #[test]
+    fn cached_320_rejects_what_it_cannot_verify() {
+        let title = format!("lb-test-{}", std::process::id());
+        let path = cached_320_path(&title);
+        let _ = std::fs::remove_file(&path);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        // Nothing there yet.
+        assert!(cached_320(&title, 0).is_none(), "an absent cache is a miss");
+
+        // Too small to be a song.
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        assert!(cached_320(&title, 0).is_none(), "a tiny file is a miss");
+
+        // Big enough, but not an MP4 at all (an error page, say).
+        let mut not_mp4 = vec![0u8; 100 * 1024];
+        not_mp4[..4].copy_from_slice(b"<htm");
+        std::fs::write(&path, &not_mp4).unwrap();
+        assert!(cached_320(&title, 0).is_none(), "a non-MP4 body is a miss");
+
+        // A real MP4 header, but for a different recording (duration mismatch).
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypM4A ");
+        mp4.extend_from_slice(&0u32.to_be_bytes());
+        mp4.extend_from_slice(&32u32.to_be_bytes());
+        mp4.extend_from_slice(b"mvhd");
+        mp4.push(0);
+        mp4.extend_from_slice(&[0, 0, 0]);
+        mp4.extend_from_slice(&[0u8; 8]);
+        mp4.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        mp4.extend_from_slice(&200_000u32.to_be_bytes()); // 200 s
+        mp4.extend_from_slice(&[0u8; 4]);
+        mp4.resize(100 * 1024, 0);
+        std::fs::write(&path, &mp4).unwrap();
+        assert!(
+            cached_320(&title, 60_000).is_none(),
+            "a 200 s file must not be served for a 60 s track"
+        );
+
+        // The same file IS served for the track it really is.
+        let hit = cached_320(&title, 200_000);
+        assert_eq!(hit.map(|b| b.len()), Some(100 * 1024), "the matching track is served");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn health_returns_200() {
         let resp = test_router()
