@@ -33,6 +33,14 @@ const chk = (name, ok, detail = "") => {
 
 // ---------------------------------------------------------------- stubs
 function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {}) {
+  const track = item || {
+    uri: "spotify:track:test1",
+    uid: "uid-1",
+    name: "Test Song",
+    artists: [{ name: "Test Artist" }],
+    metadata: { title: "Test Song", artist_name: "Test Artist", duration: "180000" },
+    duration: { milliseconds: 180_000 },
+  };
   const calls = [];
   const listeners = {};
   const player = {
@@ -47,7 +55,7 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
     addEventListener: (name, fn) => {
       (listeners[name] ||= []).push(fn);
     },
-    data: { item, contextTrack: { uid: item?.uid || "" } },
+    data: { item: track, contextTrack: { uid: track.uid } },
   };
   const el = () => {
     const node = {
@@ -55,6 +63,7 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
       children: [],
       classList: { add() {}, remove() {}, contains: () => false },
       setAttribute() {},
+      removeAttribute() {},
       getAttribute: () => null,
       appendChild(c) {
         this.children.push(c);
@@ -195,6 +204,22 @@ console.log("extension behaviour");
   const playing = env.player.isPlaying();
   const wouldResume = !playing && bridge.state.userWantedPlay;
   chk("a listener pause is never auto-resumed", !wouldResume);
+}
+
+{
+  // Every successful play hands the track to the DJ. The handoff is delayed by
+  // 1 s in the app, so the timer is run immediately here.
+  const env = makeEnv();
+  const bridge = await load(env);
+  // Boot: 500 ms to the first play, /play resolves, then 1 s to the DJ handoff.
+  await new Promise((r) => setTimeout(r, 2200));
+  const dj = env.calls.filter((c) => c.path === "/dj/intro");
+  chk("a successful play reaches the DJ", dj.length > 0, JSON.stringify(env.calls.map((c) => c.path)));
+  chk(
+    "the DJ gets the track that played",
+    dj.length > 0 && dj[0].body.title === "Test Song" && dj[0].body.artist === "Test Artist",
+    dj.length ? JSON.stringify(dj[0].body) : "no call",
+  );
 }
 
 {
