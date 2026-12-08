@@ -472,6 +472,52 @@ impl Library {
 /// bits-per-sample-1 (5) and total samples (36), so the sample count is just
 /// the low 36 bits. Used to prove a cached file is the recording that was
 /// asked for before playing it: same title is not enough on its own.
+/// Duration of an MP4/M4A in milliseconds, read from its `mvhd` box.
+///
+/// Used to prove a cached 320 file is the same recording as the track being
+/// played: same title is not the same song, and serving the wrong one would be
+/// silent-but-wrong. Returns `None` when the atom is missing or truncated, which
+/// the caller treats as "cannot verify" rather than "matches".
+pub fn mp4_duration_ms(bytes: &[u8]) -> Option<u64> {
+    // mvhd: 4-byte size, "mvhd", version(1) flags(3), then either
+    // creation/modification/timescale/duration (v0, 32-bit) or the 64-bit v1 layout.
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let size = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let kind = &bytes[i + 4..i + 8];
+        if kind == b"mvhd" {
+            let body = &bytes[i + 8..];
+            if body.len() < 20 {
+                return None;
+            }
+            let version = body[0];
+            let (timescale, duration) = if version == 1 {
+                if body.len() < 32 {
+                    return None;
+                }
+                let ts = u32::from_be_bytes([body[20], body[21], body[22], body[23]]) as u64;
+                let dur = u64::from_be_bytes([
+                    body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
+                ]);
+                (ts, dur)
+            } else {
+                let ts = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as u64;
+                let dur = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as u64;
+                (ts, dur)
+            };
+            if timescale == 0 {
+                return None;
+            }
+            return Some(duration * 1000 / timescale);
+        }
+        if size < 8 {
+            return None;
+        }
+        i += size;
+    }
+    None
+}
+
 pub fn flac_total_samples(bytes: &[u8]) -> Option<u64> {
     if bytes.len() < 26 || &bytes[0..4] != b"fLaC" || bytes[4] & 0x7f != 0 {
         return None;

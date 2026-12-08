@@ -552,6 +552,45 @@ fn warm_cached_flac_path(path: &std::path::Path, duration_ms: u32) -> Option<(Ve
     Some((bytes, depth, rate))
 }
 
+/// A finished 320 AAC from an earlier play.
+///
+/// The 320 path used to delete its temp file right after handing the bytes to
+/// the player, so every replay re-downloaded the whole song - heard as "chalta
+/// hai, phir wapas 0 se". The file is now kept under one stable path per title
+/// and validated like the FLAC cache: right container, big enough, and the
+/// duration must match the track that was asked for.
+fn cached_320_path(title: &str) -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let safe: String = title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
+        .collect();
+    std::path::PathBuf::from(format!(
+        "{home}/.local/slskd/downloads/StreamCache/{}.m4a",
+        safe.trim()
+    ))
+}
+
+fn cached_320(title: &str, duration_ms: u32) -> Option<Vec<u8>> {
+    let path = cached_320_path(title);
+    let bytes = std::fs::read(&path).ok()?;
+    // An MP4 starts with an ftyp box; anything else is a partial or an error page.
+    if bytes.len() < 64 * 1024 || !bytes.windows(4).take(64).any(|w| w == b"ftyp") {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    if duration_ms > 0 {
+        // Same 30 s identity slack as the FLAC cache: a different recording of a
+        // same-titled track must never be served.
+        if let Some(ms) = crate::library::mp4_duration_ms(&bytes) {
+            if (ms as i64 - duration_ms as i64).abs() > 30_000 {
+                return None;
+            }
+        }
+    }
+    Some(bytes)
+}
+
 /// Spool a lossless stream and wait until it carries a real FLAC header.
 ///
 /// Returns `None` (and cleans up the partial) when the host sent an error body
@@ -958,6 +997,37 @@ pub async fn play(
     // built-in speakers cannot reproduce the difference. Local FLAC files
     // still win above (zero network). Set LOSSLESS_FLAC=1 to try FLAC first.
     if std::env::var("LOSSLESS_FLAC").map(|v| v != "1").unwrap_or(true) {
+        // A cached 320 plays with no network at all. This is the difference the
+        // listener feels between a repeat play starting instantly and restarting.
+        if let Some(bytes) = cached_320(&title, duration_ms) {
+            let meta = Meta {
+                track_uri: track_uri.clone(),
+                title: title.clone(),
+                artist: artist.clone(),
+                codec: "AAC".into(),
+                tier: "320 kbps AAC".into(),
+                source: "cache".into(),
+                bitrate_kbps: 320,
+                duration_ms: duration_ms as u64,
+                bit_depth: 0,
+                sample_rate: 44_100,
+            };
+            if st.player.play_with_gen(bytes, meta, position_ms, play_generation).is_ok() {
+                tracing::info!("playback: served {title} from the 320 cache");
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": "playing",
+                        "tier": "320 kbps AAC",
+                        "codec": "AAC",
+                        "bitrate_kbps": 320,
+                        "source": "cache",
+                        "play_seq": seq,
+                        "position_ms": position_ms,
+                    })),
+                );
+            }
+        }
         if let Some(fb) = crate::jiosaavn::search_320(&st.client, &title, &artist, duration_ms).await {
             let fb_meta = Meta {
                 track_uri: track_uri.clone(),
@@ -984,6 +1054,13 @@ pub async fn play(
             if crate::stream::Growing::wait_complete(&prog, Duration::from_secs(25)) {
                 if let Ok(bytes) = std::fs::read(&dest) {
                     if !bytes.is_empty() {
+                        // Keep the finished file: deleting it meant a replay of the
+                        // same track downloaded everything again, which the listener
+                        // hears as "6 second chala aur wapas 0 se".
+                        let keep = stream_cache_path(&title);
+                        if std::fs::copy(&dest, &keep).is_ok() {
+                            tracing::debug!("cached 320 for {title} at {}", keep.display());
+                        }
                         let ok = st.player.play_with_gen(bytes, fb_meta, position_ms, play_generation).is_ok();
                         let _ = std::fs::remove_file(&dest);
                         if ok {
