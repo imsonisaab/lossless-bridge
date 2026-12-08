@@ -878,6 +878,60 @@ mod tests {
         path
     }
 
+    /// Build a minimal `ftyp` + `mvhd` MP4 header with a given timescale/duration.
+    fn mp4_header(version: u8, timescale: u32, duration: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        // ftyp box (16 bytes)
+        v.extend_from_slice(&16u32.to_be_bytes());
+        v.extend_from_slice(b"ftyp");
+        v.extend_from_slice(b"M4A ");
+        v.extend_from_slice(&0u32.to_be_bytes());
+        let body_len = if version == 1 { 36 } else { 24 };
+        v.extend_from_slice(&((8 + body_len) as u32).to_be_bytes());
+        v.extend_from_slice(b"mvhd");
+        v.push(version);
+        v.extend_from_slice(&[0, 0, 0]); // flags
+        if version == 1 {
+            v.extend_from_slice(&[0u8; 16]); // creation + modification (64-bit)
+            v.extend_from_slice(&timescale.to_be_bytes());
+            v.extend_from_slice(&duration.to_be_bytes());
+            v.extend_from_slice(&[0u8; 4]); // rate etc
+        } else {
+            v.extend_from_slice(&[0u8; 8]); // creation + modification (32-bit)
+            v.extend_from_slice(&timescale.to_be_bytes());
+            v.extend_from_slice(&(duration as u32).to_be_bytes());
+            v.extend_from_slice(&[0u8; 4]);
+        }
+        v
+    }
+
+    #[test]
+    fn mp4_duration_reads_the_mvhd() {
+        // 4 s at 1000 ticks/s, the v0 layout.
+        assert_eq!(mp4_duration_ms(&mp4_header(0, 1000, 4000)), Some(4000));
+        // v1 layout uses 64-bit duration fields.
+        assert_eq!(mp4_duration_ms(&mp4_header(1, 44_100, 44_100 * 3)), Some(3000));
+    }
+
+    #[test]
+    fn mp4_duration_refuses_unverifiable_files() {
+        // No moov/mvhd at all (a bare ftyp) must be None, never a guess.
+        let bare = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&16u32.to_be_bytes());
+            v.extend_from_slice(b"ftypM4A ");
+            v.extend_from_slice(&0u32.to_be_bytes());
+            v
+        };
+        assert_eq!(mp4_duration_ms(&bare), None);
+        // A zero timescale cannot be divided by.
+        assert_eq!(mp4_duration_ms(&mp4_header(0, 0, 1000)), None);
+        // Truncated mvhd body.
+        let mut short = mp4_header(0, 1000, 4000);
+        short.truncate(short.len() - 10);
+        assert_eq!(mp4_duration_ms(&short), None);
+    }
+
     #[test]
     fn normalise_strips_punctuation() {
         assert_eq!(normalise("Kesariya (From “Brahmastra”)"), "kesariya from brahmastra");
