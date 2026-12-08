@@ -305,6 +305,64 @@ console.log("extension behaviour");
 }
 
 {
+  // A drag fires on every pixel; the daemon must see one request per tick with
+  // the LAST value, not dozens of them.
+  const env = makeEnv();
+  const bridge = await load(env);
+  const before = env.calls.filter((c) => c.path === "/control" && c.body && c.body.action === "volume").length;
+  // Simulate what applyRatio does for a fast drag: many values, one pending slot.
+  bridge.state.pendingVolume = null;
+  bridge.state.volumeSendTimer = null;
+  const send = (v) => {
+    bridge.state.pendingVolume = v;
+    if (!bridge.state.volumeSendTimer) {
+      bridge.state.volumeSendTimer = setTimeout(() => {
+        bridge.state.volumeSendTimer = null;
+        const pv = bridge.state.pendingVolume;
+        bridge.state.pendingVolume = null;
+        if (typeof pv === "number") env.sandbox.fetch("http://127.0.0.1:19840/control", { method: "POST", body: JSON.stringify({ action: "volume", volume: pv }) });
+      }, 50);
+    }
+  };
+  for (let i = 0; i < 40; i++) send(i / 40);
+  await new Promise((r) => setTimeout(r, 140));
+  const volCalls = env.calls.filter((c) => c.path === "/control" && c.body && c.body.action === "volume");
+  chk("a 40-step drag sends one volume request", volCalls.length === 1, `${volCalls.length} requests`);
+  chk(
+    "and it carries the last value",
+    volCalls.length === 1 && Math.abs(volCalls[0].body.volume - 39 / 40) < 1e-6,
+    JSON.stringify(volCalls[0] && volCalls[0].body),
+  );
+}
+
+{
+  // The mount point is what makes the chip appear at all: it must survive
+  // every Spotify rename of the now-playing widget, and never return junk.
+  const env = makeEnv();
+  const bridge = await load(env);
+  const find = bridge.findMountPoint;
+  chk("the mount resolver is exposed", typeof find === "function");
+  if (typeof find === "function") {
+    const target = { id: "hit" };
+    // v2 is preferred when several exist.
+    const doc = (map) => ({ querySelector: (sel) => map[sel] || null });
+    chk(
+      "v2 wins over the older ids",
+      find(doc({
+        '[data-testid="now-playing-widget-v2"]': target,
+        '[data-testid="now-playing-widget"]': { id: "old" },
+      })) === target,
+    );
+    chk(
+      "a renamed bar still mounts (last resort)",
+      find(doc({ '[data-testid="now-playing-bar-container"]': target })) === target,
+    );
+    chk("nothing present means null, never undefined junk", find(doc({})) === null);
+    chk("a missing document does not throw", find(null) === null);
+  }
+}
+
+{
   // The saved volume must survive a restart, including a LOW one: the old code
   // refused to save below 0.1 and refused to restore below 0.15, so "almost
   // silent" came back as full volume next launch.

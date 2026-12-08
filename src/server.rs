@@ -608,14 +608,38 @@ fn is_known_no_lossless(title: &str, artist: &str) -> bool {
     list.iter().any(|(k, _, _)| *k == key)
 }
 
-/// Where a streamed FLAC lands: one stable path per title so a prefetch and a
-/// later `/play` find the same file.
-fn stream_cache_path(title: &str) -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
+/// A file-system-safe stem for a track title.
+///
+/// Two rules matter: only alphanumerics and spaces survive (so a title can never
+/// walk out of the cache directory with `..` or `/`), and the result is capped -
+/// a 300-character title made the file name exceed the OS limit, the open failed
+/// and the track could never play.
+fn cache_stem(title: &str) -> String {
     let safe: String = title
         .chars()
         .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
         .collect();
+    let safe = safe.trim();
+    if safe.chars().count() <= 120 {
+        return safe.to_string();
+    }
+    // Cut, but keep the name distinct: a plain truncation gave two different
+    // long titles the SAME cache file. A stable hash of the full title is
+    // appended so they stay apart.
+    let head: String = safe.chars().take(100).collect();
+    let mut h: u64 = 1469598103934665603; // FNV-1a
+    for b in title.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    format!("{}-{:016x}", head.trim(), h)
+}
+
+/// Where a streamed FLAC lands: one stable path per title so a prefetch and a
+/// later `/play` find the same file.
+fn stream_cache_path(title: &str) -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let safe = cache_stem(title);
     std::path::PathBuf::from(format!(
         "{home}/.local/slskd/downloads/StreamCache/{}.flac",
         safe.trim()
@@ -696,10 +720,7 @@ fn read_head(path: &std::path::Path, n: usize) -> Vec<u8> {
 /// duration must match the track that was asked for.
 fn cached_320_path(title: &str) -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
-    let safe: String = title
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' })
-        .collect();
+    let safe = cache_stem(title);
     std::path::PathBuf::from(format!(
         "{home}/.local/slskd/downloads/StreamCache/{}.m4a",
         safe.trim()
@@ -2634,6 +2655,28 @@ mod tests {
         assert!(len <= NO_LOSSLESS_MAX, "the list must stay bounded, got {len}");
         // The newest entries are the ones kept.
         assert!(is_known_no_lossless(&format!("Track {}", NO_LOSSLESS_MAX + 49), "Artist"));
+    }
+
+    /// The cache file name must be safe AND short: a long title used to exceed
+    /// the OS file-name limit, so the open failed and the track never played.
+    #[test]
+    fn cache_stem_is_safe_and_bounded() {
+        // Nothing can escape the cache directory.
+        let evil = cache_stem("../../etc/passwd");
+        assert!(!evil.contains('/') && !evil.contains(".."), "got {evil:?}");
+        // Long titles are cut to something the file system accepts.
+        let long = cache_stem(&"A".repeat(400));
+        assert!(long.len() <= 120, "got {} chars", long.len());
+        // File-name safe: no path separator can appear, hash suffix included.
+        assert!(!long.contains('/') && !long.contains('\\'), "got {long:?}");
+        // A normal title survives, trimmed.
+        assert_eq!(cache_stem("  Kesariya  "), "Kesariya");
+        // Two different long titles must never share a cache file.
+        assert_ne!(
+            cache_stem(&format!("{}X", "A".repeat(399))),
+            cache_stem(&format!("{}Y", "A".repeat(399))),
+            "a truncation collision would serve one track's bytes for another"
+        );
     }
 
     /// The keep set is what protects files from deletion, so its edges matter:
