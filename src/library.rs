@@ -913,6 +913,32 @@ mod tests {
         assert_eq!(mp4_duration_ms(&mp4_header(1, 44_100, 44_100 * 3)), Some(3000));
     }
 
+    /// A malformed size field must not panic or loop forever: this reads bytes
+    /// straight off the network, so every length is attacker-shaped.
+    #[test]
+    fn mp4_duration_survives_malformed_boxes() {
+        // A zero size would leave `i` unchanged and spin forever.
+        let zero_size = [0u8, 0, 0, 0, b'f', b'r', b'e', b'e'];
+        assert_eq!(mp4_duration_ms(&zero_size), None);
+        // A size smaller than the header itself.
+        let tiny = [0u8, 0, 0, 3, b'j', b'u', b'n', b'k'];
+        assert_eq!(mp4_duration_ms(&tiny), None);
+        // A size larger than the buffer.
+        let huge = [0xffu8, 0xff, 0xff, 0xff, b'm', b'd', b'a', b't'];
+        assert_eq!(mp4_duration_ms(&huge), None);
+        // A truncated mvhd.
+        let mut cut = mp4_header(0, 1000, 4000);
+        cut.truncate(20);
+        assert_eq!(mp4_duration_ms(&cut), None);
+        // An mvhd that is not the first box is still found.
+        let mut later = Vec::new();
+        later.extend_from_slice(&12u32.to_be_bytes());
+        later.extend_from_slice(b"free");
+        later.extend_from_slice(&0u32.to_be_bytes());
+        later.extend_from_slice(&mp4_header(0, 1000, 4000));
+        assert_eq!(mp4_duration_ms(&later), Some(4000));
+    }
+
     #[test]
     fn mp4_duration_refuses_unverifiable_files() {
         // No moov/mvhd at all (a bare ftyp) must be None, never a guess.
