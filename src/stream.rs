@@ -1340,8 +1340,13 @@ pub fn download_ranged(
                         .await
                         .map_err(|e| format!("range: {e}"))?;
                     let code = resp.status();
-                    if !(code.is_success() || code == reqwest::StatusCode::PARTIAL_CONTENT) {
-                        return Err(format!("http {code}"));
+                    // ONLY 206 is a range answer. A host that ignores the Range
+                    // header answers 200 with the WHOLE body: worker 0 (the one
+                    // starting at 0) would then write every byte and the other
+                    // workers would overwrite parts of it - the file ends up
+                    // "complete" but scrambled, which decodes as garbage audio.
+                    if code != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Err(format!("http {code} (expected 206 for a range)"));
                     }
                     let mut resp = resp;
                     let mut offset = start;
@@ -1485,6 +1490,52 @@ mod ranged {
             }
         });
         (format!("http://{addr}/track.flac"), handle)
+    }
+
+    /// A host that advertises ranges but answers 200 (the whole body) must be
+    /// refused: worker 0 would write every byte, the others would overwrite
+    /// parts of it, and the file would look complete while being scrambled.
+    #[test]
+    fn a_200_answer_to_a_range_is_an_error() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = vec![9u8; 1 << 20];
+        let full_len = source.len();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(64).flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let req = String::from_utf8_lossy(&buf).to_string();
+                if req.starts_with("HEAD") {
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {full_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    );
+                } else {
+                    // Ignore Range: answer the whole body with 200.
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {full_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    );
+                    let _ = stream.write_all(&source);
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("lb-200range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("x.flac");
+        let r = download_ranged(
+            reqwest::Client::new(),
+            format!("http://{addr}/x.flac"),
+            dest.clone(),
+            None,
+            64 << 20,
+        );
+        assert!(r.is_err(), "a 200 to a range must fail, got {r:?}");
+        assert!(!dest.exists(), "the scrambled file must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(handle);
     }
 
     /// A host that advertises ranges but delivers SHORT slices must be an
