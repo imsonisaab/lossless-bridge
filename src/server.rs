@@ -2314,14 +2314,20 @@ pub async fn serve(port: u16) -> anyhow::Result<()> {
     let state = AppState::new();
     // One sweep at boot, then every five minutes. Startup covers the mess a
     // previous run left behind; the loop covers long sessions.
-    let swept = sweep_incomplete(SPOOL_MAX_AGE);
+    //
+    // Both run on the blocking pool: the sweep is directory I/O, and this file
+    // already holds the P1-6 rule that blocking work never runs on a tokio
+    // worker. At boot it would also delay the listener itself.
+    let swept = tokio::task::spawn_blocking(|| sweep_incomplete(SPOOL_MAX_AGE))
+        .await
+        .unwrap_or(0);
     if swept > 0 {
         tracing::info!("spool: removed {swept} abandoned .part file(s)");
     }
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
-            sweep_incomplete(SPOOL_MAX_AGE);
+            let _ = tokio::task::spawn_blocking(|| sweep_incomplete(SPOOL_MAX_AGE)).await;
         }
     });
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
