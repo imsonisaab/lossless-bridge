@@ -2889,6 +2889,29 @@ mod contract_tests {
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
     }
 
+    /// The tolerant number reader on its own: every shape a client can send,
+    /// and the rule that a nonsense value is ignored instead of failing.
+    #[test]
+    fn lenient_ms_reads_every_shape() {
+        #[derive(serde::Deserialize)]
+        struct T {
+            #[serde(default, deserialize_with = "lenient_ms")]
+            v: Option<u64>,
+        }
+        let read = |j: &str| serde_json::from_str::<T>(j).unwrap().v;
+        assert_eq!(read(r#"{"v":1234}"#), Some(1234), "an integer");
+        assert_eq!(read(r#"{"v":1234.9}"#), Some(1234), "a float truncates");
+        assert_eq!(read(r#"{"v":"1234.9"}"#), Some(1234), "a numeric string");
+        assert_eq!(read(r#"{"v":" 42 "}"#), Some(42), "whitespace is trimmed");
+        assert_eq!(read(r#"{}"#), None, "missing");
+        assert_eq!(read(r#"{"v":null}"#), None, "null");
+        assert_eq!(read(r#"{"v":-5}"#), None, "negative is ignored");
+        assert_eq!(read(r#"{"v":"abc"}"#), None, "text is ignored");
+        assert_eq!(read(r#"{"v":[1,2]}"#), None, "an array is ignored");
+        // A huge value must not wrap or overflow into a wrong position.
+        assert_eq!(read(r#"{"v":1e30}"#), Some(u64::MAX), "clamped, not wrapped");
+    }
+
     /// /status must always be readable JSON with the fields the badge reads.
     #[tokio::test]
     async fn status_has_tier_fields() {
