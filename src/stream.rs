@@ -1322,7 +1322,14 @@ pub fn download_ranged(
         // could mistake it for a fresh download. The contract is "nothing at
         // dest after a failure".
         let _ = std::fs::remove_file(&dest);
-        return Err("host does not support ranges".into());
+        // Two different causes, two different messages: a missing length is not
+        // the same as a host that refuses ranges, and saying so saves the next
+        // debugging session from chasing the wrong thing.
+        return Err(if !ranges_ok {
+            "host does not support ranges".to_string()
+        } else {
+            "host sent no content-length (cannot verify a ranged body)".to_string()
+        });
     }
     // A capped body is a TRUNCATED body: its STREAMINFO still describes the
     // full track, so a warm-cache check would accept it and play it until the
