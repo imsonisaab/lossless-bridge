@@ -264,9 +264,18 @@ pub async fn resolve(
     let mode = st.output.read().await.mode;
     let key = CacheKey(format!("{}|{}|{}", title.to_lowercase(), artist.to_lowercase(), mode.as_str()));
 
-    if let Some(hit) = st.cache.lock().get(&key) {
-        if hit.at.elapsed() < RESOLVE_TTL {
-            return (StatusCode::OK, axum::Json(public_resolve(&hit.res))).into_response();
+    {
+        let mut cache = st.cache.lock();
+        match cache.get(&key) {
+            Some(hit) if hit.at.elapsed() < RESOLVE_TTL => {
+                return (StatusCode::OK, axum::Json(public_resolve(&hit.res))).into_response();
+            }
+            // Expired: drop it now. Left in place it would sit in the LRU as a
+            // dead entry, and a resolve that then fails would keep it forever.
+            Some(_) => {
+                cache.pop(&key);
+            }
+            None => {}
         }
     }
 
