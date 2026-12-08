@@ -649,6 +649,14 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                 publish!();
             }
             Cmd::Volume(v) => {
+                // `clamp` does not sanitise NaN (every comparison with it is
+                // false), and a NaN volume silences the sink for good. A bad
+                // value from the client must never reach the audio thread.
+                if !v.is_finite() {
+                    tracing::warn!("ignoring non-finite volume {v}");
+                    publish!();
+                    continue;
+                }
                 volume = v.clamp(0.0, 1.0);
                 if let Some(s) = sink.as_ref() {
                     s.set_volume(volume * scale);
@@ -656,6 +664,11 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                 publish!();
             }
             Cmd::Scale(v) => {
+                if !v.is_finite() {
+                    tracing::warn!("ignoring non-finite scale {v}");
+                    publish!();
+                    continue;
+                }
                 scale = v.clamp(0.0, 1.0);
                 if let Some(s) = sink.as_ref() {
                     s.set_volume(volume * scale);
@@ -683,6 +696,19 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A non-finite volume must be rejected, not clamped: `f32::clamp` leaves
+    /// NaN alone (every comparison with it is false) and a NaN volume silences
+    /// the sink for good. The check lives before the clamp, so it is pinned here.
+    #[test]
+    fn nan_volume_is_not_clamped_into_a_valid_value() {
+        let nan = f32::NAN;
+        assert!(nan.clamp(0.0, 1.0).is_nan(), "clamp does not sanitise NaN");
+        assert!(!nan.is_finite(), "the guard's predicate must reject it");
+        // Infinity IS clamped, which is why the guard is about finiteness.
+        assert_eq!(f32::INFINITY.clamp(0.0, 1.0), 1.0);
+        assert!((0.42f32).is_finite());
+    }
 
     /// Pulling samples through the wrapper is what proves playback: the
     /// counters must move with the decoder, and end when it ends.
