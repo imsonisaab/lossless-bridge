@@ -828,6 +828,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A rename that cannot happen (the final path is an occupied directory)
+    /// must fail cleanly: the partial is unlinked and progress says failed, so
+    /// nothing later treats the body as a warm hit.
+    #[test]
+    fn a_failed_promote_unlinks_the_partial() {
+        let dir = std::env::temp_dir().join(format!("lossless-promote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("ok.part");
+        std::fs::write(&part, b"fLaC\0\0\0\0").unwrap();
+        // A DIRECTORY where the final file should go: rename onto it fails.
+        let final_path = dir.join("blocked.flac");
+        std::fs::create_dir_all(&final_path).unwrap();
+
+        let shared: Arc<(Mutex<Progress>, Condvar)> =
+            Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+        let ok = finalize(shared.clone(), part.clone(), final_path.clone(), true);
+        assert!(!ok, "a failed rename is not success");
+        assert!(!part.exists(), "the partial must be unlinked");
+        let p = shared.0.lock().unwrap();
+        assert!(p.failed.is_some(), "progress must say why");
+        assert!(!p.done, "and never mark it done");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A writer that cannot complete the write (e.g. disk full / read-only target)
     /// must report failure, not success, and must not leave a file visible as
     /// complete.
