@@ -2403,6 +2403,32 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The extension reads these fields by name: `daemon` to know it is us,
+    /// `playback.state`/`time` to heal a stall at the right position, and
+    /// `current.track_uri` to know which track the deck holds. Renaming one
+    /// breaks the bridge silently, so the shape is pinned.
+    #[tokio::test]
+    async fn status_keeps_the_fields_the_extension_reads() {
+        let resp = test_router()
+            .oneshot(Request::builder().method(Method::GET).uri("/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["daemon"], "spotify-lossless-bridge", "the extension identifies us by this");
+        for key in ["state", "time", "length", "volume"] {
+            assert!(v["playback"].get(key).is_some(), "playback.{key} is read by the extension: {v}");
+        }
+        // `current` is null when nothing plays, and the extension guards for it
+        // (`st.current && st.current.track_uri`); when present it must carry the uri.
+        assert!(
+            v["current"].is_null() || v["current"]["track_uri"].is_string(),
+            "current must be null or carry track_uri: {v}"
+        );
+        assert!(v["volume"].is_number(), "volume is mirrored into the slider: {v}");
+    }
+
     /// The DJ routes are what the extension's DJ toggle talks to, so their
     /// shape is pinned: status reports a boolean and a voice, toggle flips it,
     /// and intro answers with the line it would speak.
