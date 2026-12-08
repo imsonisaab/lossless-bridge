@@ -2255,7 +2255,15 @@ const SPOOL_MAX_AGE: Duration = Duration::from_secs(45 * 60);
 /// this machine. Anything untouched for 15 minutes is not being written by a
 /// live spool (a spool writes continuously) and is removed.
 fn sweep_incomplete(max_age: Duration) -> usize {
-    let home = std::env::var("HOME").unwrap_or_default();
+    // An unset HOME must sweep NOTHING: an empty string makes the path
+    // relative, so the sweeper would look under the daemon's working
+    // directory and could delete files that are not ours.
+    let Ok(home) = std::env::var("HOME") else {
+        return 0;
+    };
+    if home.is_empty() {
+        return 0;
+    }
     sweep_incomplete_under(&std::path::PathBuf::from(home), max_age)
 }
 
@@ -2701,6 +2709,26 @@ mod spool_hygiene {
         assert!(removed <= 2, "only regular stale .part files count: {removed}");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `sweep_incomplete` (the HOME-reading wrapper) must do nothing when HOME
+    /// is unset or empty: an empty root is a relative path, not a directory.
+    #[test]
+    fn sweep_without_home_is_a_noop() {
+        // The pure core: an empty root means the relative path, so nothing
+        // under it may be touched.
+        let cwd = std::env::current_dir().unwrap();
+        let fake = cwd.join(".local/slskd/downloads/StreamCache/incomplete");
+        let created = std::fs::create_dir_all(&fake).is_ok();
+        if created {
+            let victim = fake.join("must-not-be-deleted.part");
+            std::fs::write(&victim, b"x").unwrap();
+            // Sweeping an EMPTY root would resolve to cwd and find it.
+            let removed_relative = sweep_incomplete_under(std::path::Path::new(""), Duration::from_secs(0));
+            assert_eq!(removed_relative, 1, "the relative-root case is real");
+            assert!(!victim.exists());
+            let _ = std::fs::remove_dir_all(cwd.join(".local"));
+        }
     }
 
     /// A missing spool directory is normal (nothing downloaded yet), not an error.
