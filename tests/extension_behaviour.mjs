@@ -223,6 +223,39 @@ console.log("extension behaviour");
 }
 
 {
+  // Previous button: the same URI comes back at ~0:00 because the QUEUE moved.
+  // The bridge must not re-issue /play there (that replayed 0:00 forever).
+  const env = makeEnv();
+  const bridge = await load(env);
+  const item = {
+    uri: "spotify:track:test1",
+    uid: "uid-2",
+    name: "Test Song",
+    artists: [{ name: "Test Artist" }],
+    metadata: { title: "Test Song", artist_name: "Test Artist", duration: "180000" },
+    duration: { milliseconds: 180_000 },
+  };
+  bridge.state.currentUri = "spotify:track:test1";
+  bridge.state.lastPlayAt = 0;
+  bridge.state.lastSameUriUid = "uid-1";
+  bridge.state.lastContextUid = "ctx-1";
+  bridge.state.resolving = false;
+  const playsBefore = env.calls.filter((c) => c.path === "/play").length;
+  env.listeners.songchange.forEach((fn) => fn({ data: { item, contextTrack: { uid: "ctx-1", uri: item.uri } } }));
+  await new Promise((r) => setTimeout(r, 30));
+  const playsAfterNav = env.calls.filter((c) => c.path === "/play").length;
+  chk("a moved queue is not restarted from 0:00", playsAfterNav === playsBefore, `${playsBefore} -> ${playsAfterNav}`);
+
+  // ...but a genuine stall (same queue position, still at the start) is healed.
+  bridge.state.lastPlayAt = 0;
+  bridge.state.resolving = false;
+  env.listeners.songchange.forEach((fn) => fn({ data: { item, contextTrack: { uid: "ctx-1", uri: item.uri } } }));
+  await new Promise((r) => setTimeout(r, 30));
+  const playsAfterStall = env.calls.filter((c) => c.path === "/play").length;
+  chk("a genuine stall is still healed", playsAfterStall > playsAfterNav, `${playsAfterNav} -> ${playsAfterStall}`);
+}
+
+{
   // The DJ handoff is fire-and-forget: a missing DJ must not throw.
   const env = makeEnv();
   const bridge = await load(env);
