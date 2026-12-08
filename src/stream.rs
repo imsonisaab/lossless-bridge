@@ -266,6 +266,11 @@ impl Read for Growing {
                     guard.as_ref().is_some_and(|h| h.is_finished())
                 };
                 if finished {
+                    // It ended without marking done or failed (a panic under
+                    // a non-abort profile): nobody will ever write again.
+                    if let Some(c) = p.cancel.clone() {
+                        c.store(true, Ordering::SeqCst);
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "spool writer ended before completion",
