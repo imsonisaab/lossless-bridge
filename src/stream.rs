@@ -1236,6 +1236,12 @@ mod fd_isolation {
 ///
 /// This is the parallel path for both prefetch and playback: it returns only
 /// when the file is complete, so a decoder reading it can never underrun.
+/// Download `url` in parallel byte ranges into `dest`.
+///
+/// `dest` is TRUNCATED before the first byte is written, so a caller that must
+/// keep an existing good file has to download into a temporary path and rename
+/// on success (`download_ranged_atomic` in the server does exactly that). On
+/// any failure the partial file is removed; on success every byte is present.
 pub fn download_ranged(
     client: reqwest::Client,
     url: String,
@@ -1275,6 +1281,10 @@ pub fn download_ranged(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     if !ranges_ok || total == 0 {
+        // dest was never opened, so an old file would survive and the caller
+        // could mistake it for a fresh download. The contract is "nothing at
+        // dest after a failure".
+        let _ = std::fs::remove_file(&dest);
         return Err("host does not support ranges".into());
     }
     // A capped body is a TRUNCATED body: its STREAMINFO still describes the
@@ -1498,6 +1508,43 @@ mod ranged {
             }
         });
         (format!("http://{addr}/track.flac"), handle)
+    }
+
+    /// The documented contract: an existing file at `dest` is replaced, and a
+    /// failed download leaves nothing behind (so a caller only ever sees the
+    /// old file if it used a temporary path itself).
+    #[test]
+    fn an_existing_destination_is_replaced_on_success_and_gone_on_failure() {
+        let source: Vec<u8> = (0..(1u64 << 20)).map(|i| i as u8).collect();
+        let (url, server) = serve_ranges(source.clone());
+        let dir = std::env::temp_dir().join(format!("lb-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("t.flac");
+        std::fs::write(&dest, b"old garbage that must not be read as a warm hit").unwrap();
+
+        let n = download_ranged(reqwest::Client::new(), url, dest.clone(), None, 64 << 20).unwrap();
+        assert_eq!(n, source.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), source, "the old body is fully replaced");
+
+        // A failing host (no range support) must not leave the file behind.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for stream in listener.incoming().take(8).flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789");
+            }
+        });
+        let r = download_ranged(reqwest::Client::new(), format!("http://{addr}/x.flac"), dest.clone(), None, 64 << 20);
+        assert!(r.is_err());
+        assert!(!dest.exists(), "a failed download must leave nothing at dest");
+        drop(server);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A host whose HEAD promises more bytes than its range bodies deliver:
