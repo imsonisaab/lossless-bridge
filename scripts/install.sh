@@ -65,6 +65,16 @@ fi
 
 if [ "${1:-}" = "--no-restart" ]; then echo "== restart skipped =="; exit 0; fi
 
+echo "== restart Spotify (it loads the extension at start) =="
+if pgrep -x Spotify >/dev/null; then
+  osascript -e 'quit app "Spotify"' 2>/dev/null || true
+  sleep 3
+  open -a Spotify 2>/dev/null || true
+  echo "   reopened"
+else
+  echo "   not running"
+fi
+
 echo "== restart daemon =="
 launchctl bootout "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null || true
 sleep 1
