@@ -1293,7 +1293,13 @@ pub fn download_ranged(
         .truncate(true)
         .open(&dest)
         .map_err(|e| format!("create: {e}"))?;
-    file.set_len(total).map_err(|e| format!("alloc: {e}"))?;
+    if let Err(e) = file.set_len(total) {
+        // A full disk leaves a truncated file behind if we just return: the
+        // caller's "remove on error" only covers failures AFTER this point.
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("alloc: {e}"));
+    }
     let file = Arc::new(file);
 
     let next = Arc::new(AtomicU64::new(0));
