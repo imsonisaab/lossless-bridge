@@ -1215,13 +1215,17 @@ pub async fn play(
 
     // Lossless only: ask for the FLAC tier directly. The 320 rung is never even
     // constructed on this path, so it cannot leak into playback by accident.
+    // Resolve for the mode the output is actually in: /resolve keys its cache
+    // on the mode, so a hardcoded Speakers made the two disagree and resolved
+    // for the wrong device.
+    let mode = st.output.read().await.mode;
     let Some(res) = race_resolve(
         &st.client,
         &title,
         &artist,
         duration_ms,
         isrc,
-        OutputMode::Speakers,
+        mode,
     )
     .await
     else {
