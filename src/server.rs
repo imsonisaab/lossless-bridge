@@ -393,16 +393,30 @@ fn artists_of(body: &PlayBody) -> String {
 /// `window[0]` verbatim - so it is appended to the window AND passed as the
 /// path guard: the file the decoder is reading right now is undeletable even
 /// when its stem is a race variant the window never mentions.
-fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::Path>) {
-    // Called from the main streaming path with `matched = None`, which used to
-    // return immediately: the rolling window never ran and StreamCache grew.
-    // The window alone is enough to decide what to keep.
+/// What the rolling window must keep: every window entry, plus the exact file
+/// the player was handed.
+///
+/// `matched` is the file the lookup picked or the spool given to the player. Its
+/// stem may not normalise to the query title (a numbered file, a "(From ...)"
+/// suffix, a `-raceN` spool), and `retain_only` only keeps `window[0]` verbatim -
+/// so it is appended here as well as passed as the path guard. The file the
+/// decoder is reading right now is undeletable even when its stem is a race
+/// variant the window never mentions.
+///
+/// An EMPTY result means "no information", and the caller must then delete
+/// nothing: reading it as "keep nothing" would wipe the cache.
+fn keep_set(window: &[String], matched: Option<&std::path::Path>) -> Vec<String> {
     let mut keep = window.to_vec();
     if let Some(stem) = matched.and_then(|p| p.file_stem()).and_then(|s| s.to_str()) {
         if !keep.iter().any(|w| w == stem) {
             keep.push(stem.to_string());
         }
     }
+    keep
+}
+
+fn prune_library(st: &AppState, window: &[String], matched: Option<&std::path::Path>) {
+    let keep = keep_set(window, matched);
     if keep.is_empty() {
         // No window information: deleting everything would be worse than
         // leaving the cache alone.
@@ -2430,6 +2444,26 @@ mod tests {
         let hit = cached_320(&title, 200_000);
         assert_eq!(hit.map(|b| b.len()), Some(100 * 1024), "the matching track is served");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The keep set is what protects files from deletion, so its edges matter:
+    /// an empty window is "no information" (never "keep nothing"), and the file
+    /// actually handed to the player is always in it.
+    #[test]
+    fn keep_set_protects_the_playing_file_and_never_reads_as_keep_nothing() {
+        assert!(keep_set(&[], None).is_empty(), "no window is no information");
+
+        let w = vec!["Tum Hi Ho".to_string()];
+        assert_eq!(keep_set(&w, None), w, "the window is kept as-is");
+
+        let playing = std::path::Path::new("/tmp/StreamCache/A-race1.flac");
+        let keep = keep_set(&w, Some(playing));
+        assert!(keep.contains(&"Tum Hi Ho".to_string()));
+        assert!(keep.contains(&"A-race1".to_string()), "the playing stem is protected: {keep:?}");
+
+        // Already named by the window: not duplicated.
+        let named = std::path::Path::new("/tmp/StreamCache/Tum Hi Ho.flac");
+        assert_eq!(keep_set(&w, Some(named)).len(), 1);
     }
 
     /// A catalogue search that never answers must not hold playback: the
