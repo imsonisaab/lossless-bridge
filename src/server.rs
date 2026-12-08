@@ -962,14 +962,19 @@ pub async fn play(
     let play_generation = st.player.bump_generation();
     // A new /play means the previous one's downloads are pointless. Without
     // this every skipped track left a writer thread pulling up to 256 MB.
-    {
+    // Taken under ONE lock: releasing it between installing the flag and
+    // reading it back let a concurrent /play replace the slot, so this request
+    // ended up holding the OTHER request's cancel handle and its own download
+    // could never be stopped.
+    let my_cancel = {
         let mut slot = st.play_cancel.lock();
         if let Some(prev) = slot.take() {
             prev.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        *slot = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    }
-    let my_cancel = st.play_cancel.lock().clone();
+        let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *slot = Some(std::sync::Arc::clone(&mine));
+        mine
+    };
 
     // The extension matches /status.current.track_uri against its own URI;
     // echo back what Spotify sent so the comparison can succeed.
@@ -1565,11 +1570,7 @@ pub async fn play(
         let race_cancel = race_cancel.clone();
         tokio::spawn(async move {
             loop {
-                if my_cancel
-                    .as_ref()
-                    .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
-                    .unwrap_or(false)
-                {
+                if my_cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     race_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                     break;
                 }
