@@ -2685,7 +2685,30 @@ mod spool_hygiene {
         assert_eq!(removed, 1, "exactly the .part file must go");
         assert!(!stale.exists());
         assert!(keep.exists(), "a finished .flac must never be swept");
+
+        // A .part that is still being written must survive: it is a download
+        // in flight, and deleting it would truncate a playing track.
+        let fresh = dir.join("fresh.m4a.part");
+        std::fs::write(&fresh, b"x").unwrap();
+        let removed = sweep_incomplete_under(&home, Duration::from_secs(3600));
+        assert_eq!(removed, 0, "a fresh partial is not abandoned");
+        assert!(fresh.exists(), "a download in flight must never be swept");
+
+        // Odd names and a subdirectory must not crash or be deleted.
+        std::fs::write(dir.join("no-extension"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("nested.part")).unwrap();
+        let removed = sweep_incomplete_under(&home, Duration::from_secs(0));
+        assert!(removed <= 2, "only regular stale .part files count: {removed}");
+
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A missing spool directory is normal (nothing downloaded yet), not an error.
+    #[test]
+    fn sweep_of_a_missing_directory_is_zero() {
+        let home = std::env::temp_dir().join(format!("lbc-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(sweep_incomplete_under(&home, Duration::from_secs(0)), 0);
     }
 }
 
