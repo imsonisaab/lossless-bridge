@@ -2056,7 +2056,14 @@ pub async fn spotify_closing(State(st): State<Arc<AppState>>) -> impl IntoRespon
 static DJ_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn dj_line(title: &str, artist: &str) -> String {
-    let who = if artist.trim().is_empty() { title } else { &format!("{title} by {artist}") };
+    // Owned, not a reference to a temporary: `&format!(..)` here would borrow a
+    // value that dies at the end of the statement.
+    let who = if artist.trim().is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} by {artist}")
+    };
+    let who = who.as_str();
     // Pick the vibe from the words that are actually in the metadata.
     let hay = format!("{} {}", title, artist).to_lowercase();
     let mood = if ["remix", "trap", "bass", "beat", "drill"].iter().any(|w| hay.contains(w)) {
@@ -2147,13 +2154,17 @@ pub struct DjIntro {
 
 pub async fn dj_intro(body: axum::Json<DjIntro>) -> impl IntoResponse {
     let on = DJ_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let has_title = !body.title.trim().is_empty();
     let line = dj_line(&body.title, &body.artist);
-    if on && !body.title.trim().is_empty() {
+    // `spoken` must describe what actually happened: with no title there is
+    // nothing to announce, so it stays false even though the DJ is enabled.
+    let spoken = on && has_title;
+    if spoken {
         speak_dj(line.clone());
     }
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({"ok": true, "spoken": on, "line": line})),
+        axum::Json(serde_json::json!({"ok": true, "spoken": spoken, "line": line})),
     )
 }
 
@@ -2245,9 +2256,16 @@ const SPOOL_MAX_AGE: Duration = Duration::from_secs(45 * 60);
 /// live spool (a spool writes continuously) and is removed.
 fn sweep_incomplete(max_age: Duration) -> usize {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::path::PathBuf::from(format!(
-        "{home}/.local/slskd/downloads/StreamCache/incomplete"
-    ));
+    sweep_incomplete_under(&std::path::PathBuf::from(home), max_age)
+}
+
+/// The sweeper's real work, against an explicit root.
+///
+/// Split out so it can be tested without touching the process-wide `HOME`:
+/// mutating that env var from one test changes what every other test in the
+/// same process sees, which made an unrelated cache test fail intermittently.
+fn sweep_incomplete_under(home: &std::path::Path, max_age: Duration) -> usize {
+    let dir = home.join(".local/slskd/downloads/StreamCache/incomplete");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
@@ -2331,12 +2349,14 @@ mod tests {
     /// rejection reason is pinned here.
     #[test]
     fn cached_320_rejects_what_it_cannot_verify() {
-        // Unique per run AND per thread: tests run in parallel and share the
-        // cache directory, so a pid-only name collides with itself.
+        // Unique per CALL, not per thread: tests run in parallel and share the
+        // cache directory, and a thread id is not unique across a pool that
+        // reuses workers. A counter cannot collide.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let title = format!(
-            "lb-test-{}-{:?}",
+            "lb-test-{}-{}",
             std::process::id(),
-            std::thread::current().id()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let path = cached_320_path(&title);
         let _ = std::fs::remove_file(&path);
@@ -2381,6 +2401,85 @@ mod tests {
         let hit = cached_320(&title, 200_000);
         assert_eq!(hit.map(|b| b.len()), Some(100 * 1024), "the matching track is served");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The DJ routes are what the extension's DJ toggle talks to, so their
+    /// shape is pinned: status reports a boolean and a voice, toggle flips it,
+    /// and intro answers with the line it would speak.
+    #[tokio::test]
+    async fn dj_routes_answer_the_extension() {
+        let app = test_router();
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method(Method::GET).uri("/dj/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["enabled"].is_boolean(), "status must report a boolean: {v}");
+        assert!(v["voice"].is_string());
+
+        // Toggle off, then on, and check it really flips.
+        for want in [false, true] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/dj/toggle")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!("{{\"enabled\":{want}}}")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["enabled"], want, "toggle must report what it set");
+        }
+
+        // Intro picks a line from the track's own words; with the DJ on it is
+        // spoken (here: nowhere, because the test host is muted).
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/dj/intro")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Kesariya","artist":"Arijit Singh"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["spoken"].as_bool().unwrap_or(false), "the DJ is on: {v}");
+        let line = v["line"].as_str().unwrap_or_default();
+        assert!(line.contains("Kesariya"), "the line must name the track: {line}");
+    }
+
+    /// An empty title must never speak, even with the DJ on.
+    #[tokio::test]
+    async fn dj_intro_stays_silent_without_a_title() {
+        let resp = test_router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/dj/intro")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["spoken"], false, "nothing to announce: {v}");
     }
 
     #[tokio::test]
@@ -2556,17 +2655,7 @@ mod spool_hygiene {
 
 
         // With a zero window everything `.part` is stale.
-        let removed = {
-            // Point HOME at the temp tree for the duration of the call.
-            let prev = std::env::var("HOME").ok();
-            std::env::set_var("HOME", &home);
-            let n = sweep_incomplete(Duration::from_secs(0));
-            match prev {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            n
-        };
+        let removed = sweep_incomplete_under(&home, Duration::from_secs(0));
         assert_eq!(removed, 1, "exactly the .part file must go");
         assert!(!stale.exists());
         assert!(keep.exists(), "a finished .flac must never be swept");
