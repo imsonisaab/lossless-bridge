@@ -645,7 +645,13 @@ fn warm_cached_flac_path(path: &std::path::Path, duration_ms: u32) -> Option<(Ve
         return None;
     }
     let (depth, rate) = crate::library::flac_stream_info(path).unwrap_or((16, 44_100));
-    if duration_ms > 0 && rate > 0 {
+    // An unknown duration means the identity cannot be proven. Serving it
+    // anyway is how a same-titled different recording gets played, so refuse.
+    if duration_ms == 0 {
+        tracing::debug!("cache hit refused: no duration to verify {}", path.display());
+        return None;
+    }
+    if rate > 0 {
         // Same title is not the same recording. STREAMINFO's sample count is
         // the cheapest offline identity check there is, and 30 s is the same
         // drift the resolver allows for a candidate.
