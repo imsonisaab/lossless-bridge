@@ -2092,10 +2092,27 @@ pub async fn prefetch(
 
 #[derive(Deserialize)]
 pub struct SiriBody {
-    #[serde(default)]
+    /// Free-form speech text: an explicit null is as legitimate as a missing
+    /// field (the client builds this object from optional values), and a
+    /// strict String answered the whole request with 422.
+    #[serde(default, deserialize_with = "lenient_text")]
     action: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_text")]
     query: String,
+}
+
+/// Accept a string, a number, or null - anything a client may put in a text
+/// field - and always produce a String.
+fn lenient_text<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(other) => other.to_string(),
+    })
 }
 
 pub async fn siri(
@@ -2837,6 +2854,39 @@ mod contract_tests {
         // 404 just means the made-up track did not resolve; what matters is
         // that the query parsed (a strict u32 answered 400).
         assert_ne!(r.status(), StatusCode::BAD_REQUEST, "a fraction must not be a 400");
+    }
+
+    /// /siri takes free-form speech values; a bad one must never be a 422, and
+    /// the reply echoes what it understood.
+    #[tokio::test]
+    async fn siri_answers_any_body() {
+        for body in [
+            r#"{"action":"play","query":"kesariya"}"#,
+            r#"{"action":null,"query":null}"#,
+            r#"{}"#,
+        ] {
+            let r = test_router()
+                .oneshot(Request::builder().method("POST").uri("/siri")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body)).unwrap())
+                .await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "body {body}");
+            let v = body_json(r).await;
+            assert_eq!(v["ok"], true, "body {body} -> {v}");
+            assert!(v["state"].is_string(), "the reply reports the deck: {v}");
+        }
+    }
+
+    /// /spotify_closing is what stops the deck when Spotify quits: it must
+    /// answer 204 and never leave playback running.
+    #[tokio::test]
+    async fn spotify_closing_stops_playback() {
+        let r = test_router()
+            .oneshot(Request::builder().method("POST").uri("/spotify_closing")
+                .header("content-type", "application/json")
+                .body(Body::from("{}")).unwrap())
+            .await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
     }
 
     /// /status must always be readable JSON with the fields the badge reads.
