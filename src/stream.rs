@@ -1405,7 +1405,7 @@ pub fn download_ranged(
         return Err("cancelled".into());
     }
     let got = written.load(Ordering::Relaxed);
-    if got != total {
+    if !cancelled(&cancel) && got != total {
         // The file was pre-allocated with set_len(total): a missing slice is a
         // hole that reads as silence, not an error. Never report success.
         let _ = std::fs::remove_file(&dest);
