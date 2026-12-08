@@ -2446,6 +2446,45 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The extension is a page on open.spotify.com calling 127.0.0.1, so every
+    /// POST is preceded by a preflight. If OPTIONS is not answered BEFORE
+    /// routing (a preflight reaches no handler) the browser blocks the call and
+    /// the bridge looks dead while the daemon is perfectly healthy.
+    #[tokio::test]
+    async fn a_preflight_is_answered_before_routing() {
+        let app = test_router();
+        for uri in ["/play", "/control", "/dj/toggle", "/prefetch"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().method(Method::OPTIONS).uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT, "preflight for {uri}");
+            let h = resp.headers();
+            assert_eq!(
+                h.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+                Some(SPOTIFY_ORIGIN),
+                "the extension's origin must be allowed for {uri}"
+            );
+            let methods = h.get("access-control-allow-methods").and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(methods.contains("POST"), "POST must be allowed for {uri}: {methods}");
+            assert!(methods.contains("OPTIONS"));
+        }
+    }
+
+    /// A normal response carries the CORS headers too, or the browser hides it.
+    #[tokio::test]
+    async fn a_normal_response_carries_cors_headers() {
+        let resp = test_router()
+            .oneshot(Request::builder().method(Method::GET).uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some(SPOTIFY_ORIGIN)
+        );
+    }
+
     /// The keep set is what protects files from deletion, so its edges matter:
     /// an empty window is "no information" (never "keep nothing"), and the file
     /// actually handed to the player is always in it.
