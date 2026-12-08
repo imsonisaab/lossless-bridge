@@ -269,6 +269,22 @@ console.log("extension behaviour");
 }
 
 {
+  // After a load finishes, the bridge must not keep the timeline frozen: a
+  // stuck pausedForLoading blocks onPlayPause forever (line: `if
+  // (state.pausedForLoading || state.resolving) return;`), so the play button
+  // would stop responding.
+  const env = makeEnv();
+  const bridge = await load(env);
+  // Let the boot play settle, then simulate a load in progress.
+  await new Promise((r) => setTimeout(r, 1200));
+  chk(
+    "the load hold is released after boot",
+    bridge.state.pausedForLoading === false,
+    `pausedForLoading=${bridge.state.pausedForLoading}`,
+  );
+}
+
+{
   // An ad is not a song: it must never be sent to /play as a track (that makes
   // the daemon resolve an ad title against the music catalogue).
   const ad = {
