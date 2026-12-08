@@ -340,7 +340,10 @@ pub struct PlayBody {
     duration_ms: Option<u64>,
     #[serde(default)]
     duration: Option<u64>,
-    #[serde(default)]
+    /// Lenient on purpose: the extension reports Spotify's progress, which can
+    /// be fractional. A strict u64 would reject the WHOLE request with 422 and
+    /// the extension would read that as "daemon offline".
+    #[serde(default, deserialize_with = "lenient_ms")]
     position_ms: Option<u64>,
     #[serde(default)]
     play_seq: Option<u64>,
@@ -356,6 +359,24 @@ pub struct PlayBody {
     track_uri: Option<String>,
     #[serde(default)]
     uri: Option<String>,
+}
+
+/// A millisecond field from a client that may send an integer, a float, or a
+/// numeric string - truncated to whole milliseconds, and `None` when absent or
+/// nonsensical (never an error: a bad position must not kill the request).
+fn lenient_ms<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64),
+        _ => None,
+    })
 }
 
 fn first_string(a: Option<String>, b: Option<String>) -> String {
@@ -2721,6 +2742,23 @@ mod contract_tests {
         assert_eq!(r.status(), StatusCode::OK);
         let v = body_json(r).await;
         assert_eq!(v["status"], "error");
+    }
+
+    /// A fractional position (the extension reports Spotify's progress, which
+    /// can carry a fraction) must not reject the whole request: a strict u64
+    /// here would answer 400 and the extension would read it as "daemon
+    /// offline" while the daemon is fine.
+    #[tokio::test]
+    async fn play_accepts_a_fractional_position() {
+        let r = test_router()
+            .oneshot(Request::builder().method("POST").uri("/play")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"title":"Nothing","artist":"Nobody","position_ms":1234.5}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "a fraction must not be a 400");
+        let v = body_json(r).await;
+        // Whatever happens to the track, the answer is a contract shape.
+        assert!(v["status"].is_string(), "got {v}");
     }
 
     /// /status must always be readable JSON with the fields the badge reads.
