@@ -988,6 +988,13 @@ async fn download_lossless_within(
 }
 
 /// Resolve → download → decode, then hand the PCM to the app's player.
+async fn debug_play(
+    st: State<Arc<AppState>>,
+    body: axum::Json<PlayBody>,
+) -> impl IntoResponse {
+    play(st, body).await
+}
+
 pub async fn play(
     State(st): State<Arc<AppState>>,
     body: axum::Json<PlayBody>,
@@ -1627,8 +1634,8 @@ pub async fn play(
     // so several fresh connections cost less than one 9 s stall did. The host
     // answers "not available" intermittently for the same id, so a retry often
     // turns a 320 fallback into real FLAC.
-    let mut primed = None;
-    let mut all_wrong_body = true;
+    let primed = None;
+    let all_wrong_body = true;
     let known_missing = is_known_no_lossless(&title, &artist);
     if known_missing {
         tracing::info!("playback: {title} is known to have no lossless body, single attempt");
@@ -1681,6 +1688,34 @@ pub async fn play(
         }
     }
 
+    play_lossless(
+        &st, &res, title.clone(), artist.clone(), track_uri.clone(), duration_ms, position_ms,
+        play_generation, seq, &window, primed, all_wrong_body, known_missing, &dest, fallback_rx,
+        &fb_cancel, &my_cancel,
+    )
+    .await
+}
+
+async fn play_lossless(
+    st: &Arc<AppState>,
+    res: &Resolved,
+    title: String,
+    artist: String,
+    track_uri: String,
+    duration_ms: u32,
+    position_ms: u64,
+    play_generation: u64,
+    seq: u64,
+    window: &[String],
+    mut primed: Option<(crate::stream::Growing, std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>, std::path::PathBuf)>,
+    mut all_wrong_body: bool,
+    known_missing: bool,
+    dest: &std::path::Path,
+    fallback_rx: std::sync::mpsc::Receiver<(Resolved, crate::stream::Growing, std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>, std::path::PathBuf, std::path::PathBuf)>,
+    fb_cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    my_cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (StatusCode, axum::Json<serde_json::Value>) {
+    let dest = dest.to_path_buf();
     // RACE several independent connections. The host throttles EACH connection
     // to ~6 KB/s (measured), so N parallel range requests give ~N x 6 KB/s:
     // 6 connections reach the 176 KB/s a 16/44.1 FLAC needs in real time, and
@@ -1704,7 +1739,7 @@ pub async fn play(
             }
         });
     }
-    let (race_tx, race_rx) = std::sync::mpsc::channel();
+    let (race_tx, mut race_rx) = tokio::sync::mpsc::channel(8);
     let attempts = if known_missing { 1 } else { 6 };
     for attempt in 0..attempts {
         let tx = race_tx.clone();
@@ -1732,12 +1767,15 @@ pub async fn play(
                 PRIME_BUDGET,
                 Some(cancel),
             ));
-            let _ = tx.send(r);
+            let _ = tx.blocking_send(r);
         });
     }
     for _ in 0..attempts {
-        match race_rx.recv_timeout(Duration::from_millis(10000)) {
-            Ok(Ok(p)) => {
+        match tokio::time::timeout(Duration::from_millis(10000), race_rx.recv()).await {
+            Err(_) => break,
+            Ok(None) => break,
+            Ok(Some(r)) => match r {
+            Ok(p) => {
                 // Winner. The loser keeps its own request alive (cancelling it
                 // here aborted its HTTP transfer and reported "Stalled"); it
                 // is simply never read, and its spool is reaped by the sweeper.
@@ -1747,13 +1785,13 @@ pub async fn play(
                 primed = Some(p);
                 break;
             }
-            Ok(Err(miss)) => {
+            Err(miss) => {
                 if miss != PrimeMiss::WrongBody {
                     all_wrong_body = false;
                 }
                 tracing::info!("playback: lossless race attempt missed for {title} ({miss:?})");
             }
-            Err(_) => break,
+            },
         }
     }
 
@@ -2528,7 +2566,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/resolve", get(resolve))
-        .route("/play", post(play))
+        .route("/play", post(debug_play))
         .route("/control", post(control))
         .route("/prefetch", post(prefetch))
         .route("/siri", post(siri))
