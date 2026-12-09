@@ -589,9 +589,10 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                         .ok_or("no output stream")?
                         .mixer()
                         .clone();
-                    if let Some(old) = sink.take() {
-                        old.stop();
-                    }
+                    // The old sink is stopped only after the new one really plays:
+                    // stopping it first left a silent gap at every track change
+                    // ("beech me pause ho jata hai").
+                    let old_sink = sink.take();
                     let s = Sink::connect_new(&mixer);
                     s.set_volume(volume * scale);
                     // Append BEFORE seeking: calling try_seek on an empty sink
@@ -601,13 +602,17 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                     // can prove a sample came out. A dead output stream accepts
                     // the append and plays nothing, which is exactly the
                     // "playing but silent, position 0" bug.
-                    if !wait_for_samples(&live, Duration::from_millis(300)) {
+                    // 300 ms was short for a cold decoder on a busy machine, and a
+                    // timeout threw the whole output stream away. Give it real time.
+                    if !wait_for_samples(&live, Duration::from_millis(1_500)) {
                         s.stop();
                         stream = None;
                         state = State::Idle;
                         meta = Meta::default();
                         return Err("output stream produced no samples".to_string());
                     }
+                    // The new sink is playing: now the old one can go.
+                    if let Some(old) = old_sink { old.stop(); }
                     if position_ms > 0 {
                         if let Err(e) = s.try_seek(Duration::from_millis(position_ms)) {
                             tracing::debug!("initial seek to {position_ms}ms unsupported: {e}");
