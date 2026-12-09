@@ -1634,6 +1634,53 @@ pub async fn play(
         tracing::info!("playback: {title} is known to have no lossless body, single attempt");
     }
 
+    // If the 320 body is already complete, there is nothing to win by burning
+    // six lossless connections: the listener asked for a song, and one is
+    // ready. This is the common case on a repeat play.
+    if let Ok((fb, _fb_src, _fb_prog, fb_dest, _fb_part)) = fallback_rx.try_recv() {
+        let head = read_head(&fb_dest, 64 * 1024);
+        if looks_like_audio(&head) {
+            let fb_meta = Meta {
+                track_uri: track_uri.clone(),
+                title: title.clone(),
+                artist: artist.clone(),
+                codec: fb.codec.clone(),
+                tier: fb.quality_label(),
+                source: fb.source.clone(),
+                bitrate_kbps: fb.bitrate_kbps,
+                duration_ms: duration_ms as u64,
+                bit_depth: 0,
+                sample_rate: 44_100,
+            };
+            let outcome = classify_fallback_play(st.player.play_with_gen(
+                std::fs::read(&fb_dest).unwrap_or_default(),
+                fb_meta,
+                position_ms,
+                play_generation,
+            ));
+            fb_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            match outcome {
+                FallbackPlay::Started => {
+                    tracing::info!("playback: 320 was ready before the lossless race");
+                    prune_library(&st, &window, Some(fb_dest.as_path()));
+                    return (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "status": "playing",
+                            "tier": fb.quality_label(),
+                            "codec": fb.codec,
+                            "bitrate_kbps": fb.bitrate_kbps,
+                            "source": fb.source,
+                            "play_seq": seq,
+                            "position_ms": position_ms,
+                        })),
+                    );
+                }
+                other => tracing::debug!("playback: early 320 not started: {other:?}"),
+            }
+        }
+    }
+
     // RACE several independent connections. The host throttles EACH connection
     // to ~6 KB/s (measured), so N parallel range requests give ~N x 6 KB/s:
     // 6 connections reach the 176 KB/s a 16/44.1 FLAC needs in real time, and
