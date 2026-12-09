@@ -757,14 +757,19 @@ fn cached_320(title: &str, artist: &str, duration_ms: u32) -> Option<Vec<u8>> {
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    if duration_ms > 0 {
-        // Same 30 s identity slack as the FLAC cache: a different recording of a
-        // same-titled track must never be served.
-        if let Some(ms) = crate::library::mp4_duration_ms(&bytes) {
-            if (ms as i64 - duration_ms as i64).abs() > 30_000 {
-                return None;
-            }
-        }
+    // Same rule as the FLAC cache: an unknown duration means the identity
+    // cannot be proven, and serving it anyway is how a same-titled different
+    // recording gets played.
+    if duration_ms == 0 {
+        return None;
+    }
+    let Some(ms) = crate::library::mp4_duration_ms(&bytes) else {
+        tracing::debug!("320 cache hit refused: no mvhd to verify");
+        return None;
+    };
+    // 30 s of slack: a different recording of a same-titled track must never be served.
+    if (ms as i64 - duration_ms as i64).abs() > 30_000 {
+        return None;
     }
     Some(bytes)
 }
@@ -2640,6 +2645,9 @@ mod tests {
             cached_320(&title, "Artist", 60_000).is_none(),
             "a 200 s file must not be served for a 60 s track"
         );
+
+        // An unknown duration cannot be verified: refused, not served.
+        assert!(cached_320(&title, "Artist", 0).is_none(), "no duration, no proof, no serve");
 
         // The same file IS served for the track it really is.
         let hit = cached_320(&title, "Artist", 200_000);
