@@ -2055,7 +2055,9 @@ pub async fn play(
 
 #[derive(Deserialize)]
 pub struct ControlBody {
-    #[serde(default)]
+    /// Lenient like every other client-supplied text: an explicit null is
+    /// normal from a JS `undefined`, and it must not be a 422.
+    #[serde(default, deserialize_with = "lenient_text")]
     action: String,
     #[serde(default)]
     volume: Option<f32>,
