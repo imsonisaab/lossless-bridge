@@ -737,16 +737,39 @@ fn fetch_to(
         tracing::info!("spool: response {} for {}", resp.status(), shown);
 
         let mut resp = resp;
+        // A stall in the middle of the body used to end it: the 320 tier then had
+        // nothing and /play answered 404 (heard as the song stopping at 0:00).
+        // Reconnect from the last written byte and keep going.
+        let mut stalls = 0;
         loop {
             if cancelled(cancel) {
                 return Err("cancelled".into());
             }
             let next_chunk = match tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()).await {
                 Ok(r) => r,
-                Err(_) => return Err("stalled: chunk timeout".into()),
+                Err(_) => {
+                    if stalls >= 3 {
+                        return Err("stalled: chunk timeout".into());
+                    }
+                    stalls += 1;
+                    tracing::warn!("spool: stalled at {total}, reconnecting");
+                    let mut req = client
+                        .get(url)
+                        .header("User-Agent", crate::USER_AGENT)
+                        .timeout(Duration::from_secs(120));
+                    if total > 0 {
+                        req = req.header("Range", format!("bytes={total}-"));
+                    }
+                    match req.send().await {
+                        Ok(r) if r.status().is_success() => { resp = r; continue; }
+                        Ok(r) => return Err(format!("http {}", r.status())),
+                        Err(e) => return Err(format!("fetch: {e}")),
+                    }
+                }
             };
             match next_chunk {
                 Ok(Some(chunk)) => {
+                    stalls = 0;
                     if writer_file.write_all(&chunk).is_err() {
                         return Err("write".into());
                     }
@@ -781,7 +804,25 @@ fn fetch_to(
                     }
                 }
                 Ok(None) => break,
-                Err(e) => return Err(format!("body: {e}")),
+                Err(e) => {
+                    if stalls >= 3 {
+                        return Err(format!("body: {e}"));
+                    }
+                    stalls += 1;
+                    tracing::warn!("spool: body error ({e}) at {total}, reconnecting");
+                    let mut req = client
+                        .get(url)
+                        .header("User-Agent", crate::USER_AGENT)
+                        .timeout(Duration::from_secs(120));
+                    if total > 0 {
+                        req = req.header("Range", format!("bytes={total}-"));
+                    }
+                    match req.send().await {
+                        Ok(r) if r.status().is_success() => resp = r,
+                        Ok(r) => return Err(format!("http {}", r.status())),
+                        Err(e) => return Err(format!("fetch: {e}")),
+                    }
+                }
             }
         }
         Ok(total)
