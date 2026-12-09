@@ -720,8 +720,11 @@ fn fetch_to(
             if resp.status().as_u16() == 206 || resp.status().is_success() {
                 break resp;
             }
-            if attempt < 4 {
-                tracing::warn!("spool: http {} , retrying from {total}", resp.status());
+            // A 401/403 means the URL itself is refused (an expired or missing
+            // stream token): the same request cannot succeed, so it is not retried.
+            let retryable = attempt < 4 && resp.status().as_u16() != 401 && resp.status().as_u16() != 403;
+            if retryable {
+                tracing::warn!("spool: http {}, retrying from {total}", resp.status());
                 tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
                 continue;
             }
