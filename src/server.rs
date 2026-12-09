@@ -862,20 +862,6 @@ async fn prime_flac_within(
     Err(if wrong_body { PrimeMiss::WrongBody } else { PrimeMiss::Stalled })
 }
 
-async fn prime_flac(
-    client: reqwest::Client,
-    url: String,
-    dest: std::path::PathBuf,
-) -> Option<(
-    crate::stream::Growing,
-    std::sync::Arc<(std::sync::Mutex<crate::stream::Progress>, std::sync::Condvar)>,
-    std::path::PathBuf,
-)> {
-    prime_flac_within(client, url, dest, Duration::from_millis(25000), None)
-        .await
-        .ok()
-}
-
 /// Download `url` into `dest` with parallel ranges, atomically.
 ///
 /// `download_ranged` writes ranges out of order into a pre-sized file, so a
@@ -2298,16 +2284,22 @@ pub async fn prefetch(
             match ranged {
                 Ok(Ok(n)) => tracing::info!("prefetch: {} is on disk ({} bytes, ranged)", dest.display(), n),
                 Ok(Err(e)) => {
-                    // No range support (or a host error): fall back to the
-                    // single-connection prime so prefetch is never worse.
-                    tracing::info!("prefetch: ranged failed ({e}), priming");
-                    if let Some((_src, prog, _part)) = prime_flac(client, url, dest).await {
+                    // A prefetch is an optimisation: when the host refuses ranges
+                    // (or answers 401), a 25 s prime here competes with /play for
+                    // the same stream and the listener waits ~20 s. A short try
+                    // warms what it can; /play spools on demand anyway.
+                    tracing::info!("prefetch: ranged failed ({e}), short prime");
+                    if let Ok((_src, prog, _part)) =
+                        prime_flac_within(client, url, dest, Duration::from_secs(8), None).await
+                    {
                         drop(prog);
                     }
                 }
                 Err(e) => {
-                    tracing::info!("prefetch: ranged task failed ({e}), priming");
-                    if let Some((_src, prog, _part)) = prime_flac(client, url, dest).await {
+                    tracing::info!("prefetch: ranged task failed ({e}), short prime");
+                    if let Ok((_src, prog, _part)) =
+                        prime_flac_within(client, url, dest, Duration::from_secs(8), None).await
+                    {
                         drop(prog);
                     }
                 }
