@@ -2354,11 +2354,23 @@ pub async fn siri(
     )
 }
 
-/// Spotify quit. Stop audio too: without this the bridge kept playing into an
-/// empty room after the app it belongs to had closed.
+/// The page is going away (the extension sends this from `beforeunload`).
+///
+/// That event also fires on a reload, a navigation or a renderer restart - not
+/// only on quitting the app - and `stop()` bumps the play generation, so the
+/// page that came back could never resume: heard as "ruk gaya hai". Give the
+/// page a moment to come back and only stop if nothing plays again.
 pub async fn spotify_closing(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    st.player.stop();
-    tracing::info!("spotify closed: playback stopped");
+    let gen_before = st.player.generation();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if st.player.generation() == gen_before {
+            st.player.stop();
+            tracing::info!("spotify closed: nothing came back, playback stopped");
+        } else {
+            tracing::info!("spotify closed: a new play came back, kept playing");
+        }
+    });
     StatusCode::NO_CONTENT
 }
 
