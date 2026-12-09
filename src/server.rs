@@ -31,12 +31,15 @@ const RESOLVE_CACHE_MAX: usize = 1000;
 #[serde(rename_all = "lowercase")]
 pub enum OutputMode {
     Speakers,
+    /// Private output: Bluetooth, USB or wired headset.
+    Bluetooth,
 }
 
 impl OutputMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             OutputMode::Speakers => "speakers",
+            OutputMode::Bluetooth => "bt",
         }
     }
 }
@@ -51,9 +54,12 @@ pub struct OutputState {
 
 impl Default for OutputState {
     fn default() -> Self {
+        // Read once at startup: the device is whatever the audio backend has
+        // open, so the status tells the truth instead of naming a constant.
+        let device = crate::output::default_output_name();
         Self {
-            mode: OutputMode::Speakers,
-            device: "MacBook Speakers".into(),
+            mode: crate::output::mode_for_name(&device),
+            device: if device.is_empty() { "unknown".into() } else { device },
         }
     }
 }

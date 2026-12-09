@@ -146,7 +146,9 @@ function makeEnv({ playing = true, progress = 0, volume = 0.7, item = null } = {
     navigator: { userAgent: "test", sendBeacon: () => true },
     location: { href: "https://open.spotify.com/", hostname: "open.spotify.com" },
     MutationObserver: class { observe() {} disconnect() {} },
-    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    // A real rAF passes a timestamp; the spring integrates on it, so a stub
+    // that calls fn() with no argument would make every frame NaN.
+    requestAnimationFrame: (fn) => setTimeout(() => fn(performance.now()), 0),
     XMLHttpRequest: class {},
     performance: { now: () => Date.now() },
     history: { pushState() {}, replaceState() {} },
@@ -341,6 +343,36 @@ console.log("extension behaviour");
     volCalls.length === 1 && Math.abs(volCalls[0].body.volume - 39 / 40) < 1e-6,
     JSON.stringify(volCalls[0] && volCalls[0].body),
   );
+}
+
+{
+  // The spring runner is what replaced the fixed CSS curves: it must move
+  // frame by frame towards its target, settle ON the target, and accept a new
+  // target mid-flight.
+  const env = makeEnv();
+  const bridge = await load(env);
+  const seen = [];
+  bridge.springTo("t1", 0, 1, (v) => seen.push(v), { stiffness: 200, damping: 20 });
+  await new Promise((r) => setTimeout(r, 500));
+  chk("the spring runs", seen.length > 2, `${seen.length} frames`);
+  chk(
+    "it travels from the start to the target",
+    seen[0] >= 0 && Math.max(...seen) >= 0.99,
+    `first=${seen[0]} max=${Math.max(...seen)}`,
+  );
+  chk(
+    "it settles on the target (a spring may overshoot a little)",
+    Math.abs(seen[seen.length - 1] - 1) < 0.01,
+    `${seen[seen.length - 1]}`,
+  );
+
+  // A new target mid-flight is picked up, not queued behind the old one.
+  const mid = [];
+  bridge.springTo("t2", 0, 1, (v) => mid.push(v), { stiffness: 120, damping: 20 });
+  await new Promise((r) => setTimeout(r, 40));
+  bridge.springTo("t2", 1, 0, (v) => mid.push(v), { stiffness: 120, damping: 20 });
+  await new Promise((r) => setTimeout(r, 1500));
+  chk("a re-target is honoured", Math.abs(mid[mid.length - 1] - 0) < 0.01, `${mid[mid.length - 1]}`);
 }
 
 {

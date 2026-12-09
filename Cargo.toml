@@ -27,6 +27,7 @@ futures = "0.3"
 parking_lot = "0.12"
 tower = { version = "0.5", features = ["util"] }
 urlencoding = "2"
+cpal = "0.16"
 rodio = { version = "0.21", features = ["flac", "wav", "mp4"] }
 
 [profile.release]

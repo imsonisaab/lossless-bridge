@@ -18,6 +18,7 @@ pub mod library;
 pub mod monochrome;
 pub mod player;
 pub mod resolver;
+pub mod output;
 pub mod server;
 pub mod stream;
 

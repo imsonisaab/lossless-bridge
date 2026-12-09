@@ -1029,6 +1029,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cpal",
  "des",
  "ecb",
  "futures",
