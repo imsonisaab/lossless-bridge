@@ -2091,7 +2091,8 @@ pub async fn control(
         }
         "mute" => st.player.set_volume(0.0),
         "unmute" => st.player.set_volume(1.0),
-        _ => {}
+        // A typo in the extension would otherwise do nothing and report ok.
+        other => tracing::debug!("control: unknown action {other:?}"),
     }
     let snap = st.player.snapshot();
     (
