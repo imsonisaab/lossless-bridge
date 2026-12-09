@@ -2379,7 +2379,9 @@ pub async fn spotify_closing(State(st): State<Arc<AppState>>) -> impl IntoRespon
 // lines are chosen from the track's own mood words, and the announcement is
 // spoken at low volume so it never competes with the music.
 
-static DJ_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// Off by default: the announcer talks over the music and the listener asked
+// for it to stay quiet unless they turn it on themselves.
+static DJ_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn dj_line(title: &str, artist: &str) -> String {
     // Owned, not a reference to a temporary: `&format!(..)` here would borrow a
