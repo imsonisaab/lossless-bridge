@@ -2416,6 +2416,12 @@ fn dj_line(title: &str, artist: &str) -> String {
 }
 
 /// Speak `line` with the local voice at a low volume, in the background.
+/// Whether an intro is spoken at all: the DJ is on, there is a track to name,
+/// and the listener has not paused it (the extension asks after every /play).
+fn dj_should_speak(on: bool, title: &str, playing: bool) -> bool {
+    on && !title.trim().is_empty() && playing
+}
+
 fn speak_dj(line: String) {
     // One announcement at a time, newest wins.
     //
@@ -2497,13 +2503,16 @@ pub struct DjIntro {
     artist: String,
 }
 
-pub async fn dj_intro(body: axum::Json<DjIntro>) -> impl IntoResponse {
+pub async fn dj_intro(State(st): State<Arc<AppState>>, body: axum::Json<DjIntro>) -> impl IntoResponse {
     let on = DJ_ON.load(std::sync::atomic::Ordering::Relaxed);
-    let has_title = !body.title.trim().is_empty();
     let line = dj_line(&body.title, &body.artist);
+    // The extension asks for an intro after every /play, paused or not - so a
+    // paused deck kept getting a voice over it ("pause karke rakha tha, ab bhi
+    // baj gaya peeche se"). Nothing is announced while the listener has it paused.
+    let playing = !matches!(st.player.snapshot().state, crate::player::State::Paused | crate::player::State::Idle);
     // `spoken` must describe what actually happened: with no title there is
     // nothing to announce, so it stays false even though the DJ is enabled.
-    let spoken = on && has_title;
+    let spoken = dj_should_speak(on, &body.title, playing);
     if spoken {
         speak_dj(line.clone());
     }
@@ -2994,9 +3003,20 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(v["spoken"].as_bool().unwrap_or(false), "the DJ is on: {v}");
+        // Nothing plays in this test host, so the intro is held back: spoken
+        // describes what happened, and a paused deck gets no voice.
+        assert!(!v["spoken"].as_bool().unwrap_or(true), "nothing is playing: {v}");
         let line = v["line"].as_str().unwrap_or_default();
         assert!(line.contains("Kesariya"), "the line must name the track: {line}");
+    }
+
+    /// A paused deck must never speak, however the intro was asked for.
+    #[test]
+    fn the_dj_is_silent_while_the_listener_has_it_paused() {
+        assert!(dj_should_speak(true, "Kesariya", true));
+        assert!(!dj_should_speak(true, "Kesariya", false), "paused deck must stay silent");
+        assert!(!dj_should_speak(false, "Kesariya", true), "DJ off");
+        assert!(!dj_should_speak(true, "   ", true), "no track to name");
     }
 
     /// An empty title must never speak, even with the DJ on.
