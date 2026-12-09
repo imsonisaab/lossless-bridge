@@ -2325,9 +2325,18 @@ fn speak_dj(line: String) {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(old) = guard.as_mut() {
+        if let Some(mut old) = guard.take() {
             let _ = old.kill();
-            let _ = old.wait();
+            // Bounded: a child that ignores SIGTERM must not hold this mutex
+            // (and so every future announcement) forever.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+            while std::time::Instant::now() < deadline {
+                match old.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
         }
         // `say` is local and instant; -r 190 is a natural pace, and the audio
         // unit volume is kept low so the music stays dominant.
