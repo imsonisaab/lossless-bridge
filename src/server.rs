@@ -2340,7 +2340,7 @@ fn speak_dj(line: String) {
         }
         // `say` is local and instant; -r 190 is a natural pace, and the audio
         // unit volume is kept low so the music stays dominant.
-        if let Ok(child) = std::process::Command::new("say")
+        match std::process::Command::new("say")
             .arg("-v")
             .arg("Rishi")
             .arg("-r")
@@ -2348,7 +2348,10 @@ fn speak_dj(line: String) {
             .arg(&line)
             .spawn()
         {
-            *guard = Some(child);
+            Ok(child) => *guard = Some(child),
+            // No `say` on this machine: the DJ is silent, but that must be
+            // visible in the log instead of looking like it worked.
+            Err(e) => tracing::debug!("dj: could not speak ({e})"),
         }
     });
 }
