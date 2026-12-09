@@ -694,16 +694,39 @@ fn fetch_to(
         .build()
         .map_err(|e| format!("no runtime: {e}"))?;
     rt.block_on(async {
-        let resp = client
-            .get(url)
-            .header("User-Agent", crate::USER_AGENT)
-            .timeout(Duration::from_secs(120))
-            .send()
-            .await
-            .map_err(|e| format!("fetch: {e}"))?;
-        if !resp.status().is_success() {
+        // A dropped connection used to end the whole body: the 320 tier then had
+        // nothing, /play answered 404, and the listener heard the song stop with
+        // the timeline back at 0:00. Retry from the last byte with a Range.
+        let mut total = 0u64;
+        let mut attempt = 0;
+        let resp = loop {
+            attempt += 1;
+            let mut req = client
+                .get(url)
+                .header("User-Agent", crate::USER_AGENT)
+                .timeout(Duration::from_secs(120));
+            if total > 0 {
+                req = req.header("Range", format!("bytes={total}-"));
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if attempt < 4 => {
+                    tracing::warn!("spool: fetch failed ({e}), retrying from {total}");
+                    tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(format!("fetch: {e}")),
+            };
+            if resp.status().as_u16() == 206 || resp.status().is_success() {
+                break resp;
+            }
+            if attempt < 4 {
+                tracing::warn!("spool: http {} , retrying from {total}", resp.status());
+                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+                continue;
+            }
             return Err(format!("http {}", resp.status()));
-        }
+        };
         // Byte-slicing a URL panicked whenever byte 60 landed inside a
         // multi-byte character, and `panic = "abort"` turned that into a dead
         // daemon. Truncate by characters.
@@ -711,7 +734,6 @@ fn fetch_to(
         tracing::info!("spool: response {} for {}", resp.status(), shown);
 
         let mut resp = resp;
-        let mut total = 0u64;
         loop {
             if cancelled(cancel) {
                 return Err("cancelled".into());
