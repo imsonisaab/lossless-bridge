@@ -943,10 +943,6 @@ async fn download_lossless_within(
     duration_ms: u32,
     budget: Duration,
 ) -> Option<(Vec<u8>, u8, u32)> {
-    // A prefetch may have finished the file between the warm check and here.
-    if let Some(hit) = warm_cached_flac_path(&dest, duration_ms) {
-        return Some(hit);
-    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let task = {
