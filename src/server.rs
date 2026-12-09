@@ -1187,6 +1187,23 @@ pub async fn play(
         }
     }
 
+    // Both rungs run together from here.
+    //
+    // The 320 block below can take seconds (search, download, play), and the
+    // lossless resolve used to start only after it had FAILED - so the first
+    // play of a track paid both waits one after the other. Racing them means
+    // the play costs the slower one, not the sum.
+    let mode_now = st.output.read().await.mode;
+    let lossless_search = {
+        let client = st.client.clone();
+        let title = title.clone();
+        let artist = artist.clone();
+        let isrc = isrc.map(|v| v.to_string());
+        tokio::spawn(async move {
+            race_resolve(&client, &title, &artist, duration_ms, isrc.as_deref(), mode_now).await
+        })
+    };
+
     // DIRECT 320 MODE (default). The lossless host serves ~135 KB/s across
     // 1-4 connections while a 16-bit FLAC needs 176 KB/s to stay real-time,
     // so streaming FLAC stutters. 320 kbps AAC needs only ~40 KB/s and the
@@ -1299,16 +1316,8 @@ pub async fn play(
     // Resolve for the mode the output is actually in: /resolve keys its cache
     // on the mode, so a hardcoded Speakers made the two disagree and resolved
     // for the wrong device.
-    let mode = st.output.read().await.mode;
-    let Some(res) = race_resolve(
-        &st.client,
-        &title,
-        &artist,
-        duration_ms,
-        isrc,
-        mode,
-    )
-    .await
+    // The search that started before the 320 block: reuse it, never repeat it.
+    let Some(res) = lossless_search.await.unwrap_or(None)
     else {
         // No lossless source at all. Falling through to 404 is what made the
         // listener hear nothing for minutes and then one native Spotify blip:
