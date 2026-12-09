@@ -2350,7 +2350,8 @@ pub async fn dj_status() -> impl IntoResponse {
         axum::Json(serde_json::json!({
             "enabled": DJ_ON.load(std::sync::atomic::Ordering::Relaxed),
             "voice": "Rishi",
-            "songs_in_set": 0,
+            // No set tracking exists, so no count is reported: a constant 0
+            // would claim the DJ has nothing queued, which is not a fact.
             "current_vibe": "auto",
         })),
     )
