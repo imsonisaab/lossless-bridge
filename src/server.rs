@@ -99,6 +99,12 @@ pub struct AppState {
     /// so a superseded request stops pulling bytes instead of finishing a
     /// 256 MB body nobody wants.
     pub play_cancel: parking_lot::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    /// Last time the extension was heard from (/status, /play, /dj/intro...).
+    /// A `pagehide`/`beforeunload` beacon is NOT proof the page is gone: it
+    /// fires on tab switches, navigations and renderer restarts too. The
+    /// closing guard therefore only stops the deck when the client has been
+    /// silent for a window AND no new play arrived.
+    last_client_seen: std::sync::Mutex<Instant>,
 }
 
 impl AppState {
@@ -137,6 +143,7 @@ impl AppState {
             },
             started: Instant::now(),
             play_cancel: parking_lot::Mutex::new(None),
+            last_client_seen: std::sync::Mutex::new(Instant::now()),
         })
     }
 }
@@ -168,7 +175,23 @@ pub struct Playback {
     pub deck: &'static str,
 }
 
+/// Record that the extension page is alive (any client route).
+impl AppState {
+    pub(crate) fn touch_client(&self) {
+        if let Ok(mut seen) = self.last_client_seen.lock() {
+            *seen = Instant::now();
+        }
+    }
+    pub(crate) fn client_seen_secs_ago(&self) -> u64 {
+        match self.last_client_seen.lock() {
+            Ok(seen) => seen.elapsed().as_secs(),
+            Err(_) => u64::MAX,
+        }
+    }
+}
+
 pub async fn status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    st.touch_client();
     let out = st.output.read().await;
     let cached = st.cache.lock().len();
     let body = Status {
@@ -2363,13 +2386,24 @@ pub async fn siri(
 pub async fn spotify_closing(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let gen_before = st.player.generation();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if st.player.generation() == gen_before {
-            st.player.stop();
-            tracing::info!("spotify closed: nothing came back, playback stopped");
-        } else {
-            tracing::info!("spotify closed: a new play came back, kept playing");
+        // `beforeunload`/`pagehide` also fire on a tab switch, a navigation
+        // or a renderer restart while the song is mid-play. A healthy
+        // in-flight track sends no fresh /play, so generation alone cannot
+        // tell "page came back" from "page still there". The extension polls
+        // /status every ~600 ms while alive, so require real silence first.
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if st.client_seen_secs_ago() < 15 {
+                tracing::info!("spotify closing beacon ignored: extension still polling");
+                return;
+            }
+            if st.player.generation() != gen_before {
+                tracing::info!("spotify closed: a new play came back, kept playing");
+                return;
+            }
         }
+        st.player.stop();
+        tracing::info!("spotify closed: client silent 15s, playback stopped");
     });
     StatusCode::NO_CONTENT
 }
@@ -3232,6 +3266,26 @@ mod contract_tests {
                 .body(Body::from("{}")).unwrap())
             .await.unwrap();
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// A tab switch fires the same closing beacon as a real quit. While the
+    /// extension is still polling /status the deck must NOT stop: that stop
+    /// is the "gaana aadha chal raha tha, ekdam se ruk gaya, timeline 00"
+    /// report. The guard keys on client silence, not on a fresh /play.
+    #[tokio::test]
+    async fn spotify_closing_ignored_while_client_alive() {
+        let st = AppState::with_library_root(None);
+        st.touch_client();
+        assert!(st.client_seen_secs_ago() < 15, "fresh poll must read as alive");
+        let r = router(st.clone())
+            .oneshot(Request::builder().method("POST").uri("/spotify_closing")
+                .header("content-type", "application/json")
+                .body(Body::from("{}")).unwrap())
+            .await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        // Give the guard its first ticks: a live client keeps it from stopping.
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(st.player.snapshot_shared().state, crate::player::State::Idle);
     }
 
     /// The tolerant number reader on its own: every shape a client can send,
