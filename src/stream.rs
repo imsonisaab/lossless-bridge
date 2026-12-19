@@ -745,7 +745,8 @@ fn fetch_to(
             if cancelled(cancel) {
                 return Err("cancelled".into());
             }
-            let next_chunk = match tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()).await {
+            let chunk = tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()).await;
+            let chunk = match chunk {
                 Ok(r) => r,
                 Err(_) => {
                     if stalls >= 3 {
@@ -761,13 +762,19 @@ fn fetch_to(
                         req = req.header("Range", format!("bytes={total}-"));
                     }
                     match req.send().await {
-                        Ok(r) if r.status().is_success() => { resp = r; continue; }
+                        Ok(r) if r.status().is_success() => {
+                            // The reconnect must REPLACE the response the loop
+                            // reads from, or the next chunk comes from the
+                            // dead connection and the body never advances.
+                            resp = r;
+                            continue;
+                        }
                         Ok(r) => return Err(format!("http {}", r.status())),
                         Err(e) => return Err(format!("fetch: {e}")),
                     }
                 }
             };
-            match next_chunk {
+            match chunk {
                 Ok(Some(chunk)) => {
                     stalls = 0;
                     if writer_file.write_all(&chunk).is_err() {
