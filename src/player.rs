@@ -89,6 +89,11 @@ enum Cmd {
     Volume(f32),
     Scale(f32),
     Seek(u64),
+    /// Drop the output stream so the next play opens the CURRENT default
+    /// device. Without this the stream opened once (at startup, on the
+    /// speakers) and every later play - including one after headphones were
+    /// connected - went to that same stale device.
+    Reopen,
     Snapshot(Sender<Snapshot>),
 }
 
@@ -425,6 +430,16 @@ impl Player {
     pub fn halt(&self) {
         self.send_quiet(Cmd::Stop);
     }
+
+    /// Forget the open output stream so the next play binds to the CURRENT
+    /// default device (headphones plugged in after the daemon started used to
+    /// keep playing into the speakers' stale stream forever).
+    ///
+    /// No generation bump: this is housekeeping, not a user stop, and a `/play`
+    /// already in flight must still pass the staleness fence.
+    pub fn reopen_output(&self) {
+        self.send_quiet(Cmd::Reopen);
+    }
     pub fn set_volume(&self, v: f32) {
         self.send_quiet(Cmd::Volume(v));
     }
@@ -511,6 +526,8 @@ fn open_stream() -> Result<OutputStream, String> {
 /// bumped it) and must not reach the device.
 fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: SharedSnapshot) {
     let mut stream: Option<OutputStream> = None;
+    // Which device the open stream was created on; compared on every play.
+    let mut opened_on = String::new();
     let mut sink: Option<Sink> = None;
     let mut state = State::Idle;
     let mut meta = Meta::default();
@@ -571,11 +588,14 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                     let decoder = Decoder::try_from(BufReader::new(BoxReader(source)))
                         .map_err(|e| format!("decode: {e}"))?;
                     let live = shared.begin_live(decoder.sample_rate(), decoder.channels() as u32);
-                    // Re-open on a dead or missing device: unplugging
-                    // headphones or a CoreAudio change used to leave audio
-                    // dead until the daemon restarted.
-                    if stream.is_none() {
+                    // Re-open when the default device changed since the stream
+                    // was opened (headphones plugged in / unplugged). Keeping
+                    // the old stream meant audio stayed on the speakers even
+                    // though the system output was the headset.
+                    let want = crate::output::default_output_name();
+                    if stream.is_none() || (!want.is_empty() && want != opened_on) {
                         stream = Some(open_stream()?);
+                        opened_on = crate::output::default_output_name();
                     }
                     // `Decoder::try_from` can block for seconds on a growing
                     // source; a Stop or newer Play may have landed meanwhile.
@@ -642,6 +662,18 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                     s.play();
                     state = State::Playing;
                 }
+                publish!();
+            }
+            Cmd::Reopen => {
+                // Stop first so the old device goes quiet, then drop the
+                // stream: the next Play re-opens whatever is default by then.
+                if let Some(s) = sink.take() {
+                    s.stop();
+                }
+                stream = None;
+                opened_on.clear();
+                shared.clear_live();
+                state = State::Idle;
                 publish!();
             }
             Cmd::Stop => {
@@ -847,5 +879,17 @@ mod tests {
             "a play stamped {gen} was superseded by halt (now {})",
             p.generation()
         );
+    }
+
+    #[test]
+    fn reopening_the_output_does_not_supersede_the_next_play() {
+        // Same contract as halt: dropping the stale stream so the next play
+        // binds the CURRENT default device (headphones just connected) is
+        // housekeeping, not a user stop, so it must not bump the generation.
+        let p = Player::new();
+        let gen = p.generation();
+        p.reopen_output();
+        assert_eq!(p.generation(), gen, "reopen must not bump the generation");
+        assert_eq!(p.snapshot().state, State::Idle, "reopen clears the deck");
     }
 }
