@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use cpal::traits::HostTrait;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 
 /// Ack value for a Play that a newer one displaced.
@@ -506,9 +507,36 @@ fn settle(state: State, sink_empty: bool) -> State {
     }
 }
 
-/// Open the default output, retrying once: a transient CoreAudio failure
-/// (device change, sleep/wake) should not kill playback permanently.
-fn open_stream() -> Result<OutputStream, String> {
+/// Open the default output. When the track's own rate is supported by the
+/// device, the stream is opened AT that rate: rodio resamples anything that
+/// does not match with simple linear interpolation, which rolls off the top
+/// end - lossless then sounds dull next to the same song in another player.
+/// Anything else (device busy, rate unsupported) falls back to the default
+/// stream, so a rate the device cannot do never kills playback.
+fn open_stream(preferred_rate: u32) -> Result<OutputStream, String> {
+    if preferred_rate > 0 {
+        if let Some(device) = cpal::default_host().default_output_device() {
+            if let Ok(configs) = rodio::stream::supported_output_configs(&device) {
+                for config in configs {
+                    if config.sample_rate().0 != preferred_rate {
+                        continue;
+                    }
+                    // Only the rate is ours: channels and format stay as the
+                    // device reports them, so we never invent a layout.
+                    if let Ok(s) = OutputStreamBuilder::default()
+                        .with_device(device)
+                        .with_supported_config(&config)
+                        .open_stream()
+                    {
+                        tracing::info!("output stream opened at {preferred_rate} Hz (no resampling)");
+                        return Ok(s);
+                    }
+                    break;
+                }
+            }
+        }
+        tracing::info!("device does not take {preferred_rate} Hz, using its default rate");
+    }
     match OutputStreamBuilder::open_default_stream() {
         Ok(s) => Ok(s),
         Err(first) => {
@@ -594,7 +622,10 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>, generation: Arc<AtomicU64>, shared: Sha
                     // though the system output was the headset.
                     let want = crate::output::default_output_name();
                     if stream.is_none() || (!want.is_empty() && want != opened_on) {
-                        stream = Some(open_stream()?);
+                        // Open at the track's own rate when the device can take
+                        // it: the mixer's resampler is linear interpolation and
+                        // dulls the top end.
+                        stream = Some(open_stream(decoder.sample_rate())?);
                         opened_on = crate::output::default_output_name();
                     }
                     // `Decoder::try_from` can block for seconds on a growing

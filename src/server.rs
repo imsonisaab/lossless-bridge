@@ -1215,8 +1215,16 @@ pub async fn play(
         let title = title.clone();
         let artist = artist.clone();
         let isrc = isrc.map(|v| v.to_string());
+        let mode = mode_now;
         tokio::spawn(async move {
-            race_resolve(&client, &title, &artist, duration_ms, isrc.as_deref(), mode_now).await
+            // Bluetooth re-encodes the stream anyway (SBC/AAC over A2DP), so a
+            // FLAC resolve there buys nothing audible and costs seconds of
+            // search on every play. The headset's own ceiling is the 320 rung.
+            if mode == OutputMode::Bluetooth {
+                tracing::info!("playback: bluetooth output, skipping lossless search (320 is the ceiling)");
+                return None;
+            }
+            race_resolve(&client, &title, &artist, duration_ms, isrc.as_deref(), mode).await
         })
     };
 
